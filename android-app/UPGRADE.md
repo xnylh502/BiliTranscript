@@ -1,142 +1,59 @@
-# 升级说明 v2（本次大改）
-
-本次把 App 从「单页提取」重构为「**共享管线 + 三页大厂风 UI + 历史/设置 + 字幕优先 + 可插拔大模型/人声分离**」。
-下面分两部分：**开箱即用的**（已写好，编译即生效）和**需要你放模型才生效的**。
+# 升级说明
 
 ---
 
-## 一、开箱即用（无需任何模型文件，编译即生效）
+## v3.1.0 — 模型解压卡 99% 彻底修复 & 悬浮窗全面翻新
 
-| 能力 | 说明 |
-|---|---|
-| **字幕优先** | 有 B站 官方/AI 字幕时直接抓取，秒出、100% 准确，自动降级到语音识别 |
-| **低码率音频** | 默认下载最低码率音频流，下载/解码更快，识别精度无损 |
-| **历史记录** | 每次提取自动入库（JSON 文件存储，零额外依赖），可搜索/收藏/删除/秒开 |
-| **设置页** | 引擎切换、语言、线程、字幕优先、自动复制、缓存清理、Cookie 等全部可调 |
-| **分享入口** | 在 B站 点「分享 → 文案福特」直接开提；也可直接「打开」B站链接 |
-| **剪贴板识别** | 打开 App 自动识别剪贴板里的 B站 链接并预填 |
-| **SRT 导出** | 字幕来源带时间轴时，可导出 `.srt` 字幕文件 |
-| **缓存自愈** | 提取无论成败都清缓存（修复旧漏洞），启动再清扫一次残留 |
-| **共享管线** | 主界面与悬浮球走同一条 `TranscriptionPipeline`，不再两份重复代码 |
+### 1. Cohere Transcribe 2 Nano / tar.bz2 解压卡 99% 修复
 
-新增/改动的核心文件：
+**根因定位：**
+- `sherpa-onnx-cohere-transcribe-2.0-nano-int8.tar.bz2`（492 MB）解压后约 **970 MB**（`cohere-encoder.int8.onnx` 占 754 MB），在服务器 x86_64 JVM 上用纯 Java `BZip2CompressorInputStream` 实测需 **103.2 秒**，手机端耗时更长。
+- 旧版 `ModelManager.extractTarBz2()` 传入空进度回调并将 UI 锁死在 `99% · 正在解压模型包…`；循环内无取消检查；下载分片缺少精确长度校验与断流检查；解压失败未删除损坏压缩包，重试会陷入无限 99% 循环。
 
-```
-AppSettings.kt            设置数据 + SharedPreferences 仓库
-HistoryRepository.kt      历史记录（JSON 文件）
-TranscriptResult.kt       共享结果类型（含时间轴段）
-AppGraph.kt               极简依赖容器（单例）
-TranscriptionPipeline.kt  共享提取管线（字幕优先→下载→解码→分离→识别）
-VocalSeparator.kt         人声分离架子（待接后端）
-SrtExporter.kt            SRT 导出
-SpeechRecognizer.kt       改为按设置驱动 + Whisper 路径
-BiliDownloader.kt         + 字幕抓取 + 低码率选择
-UiComponents/Home/History/Settings Screen + MainActivity   全新 UI
-```
+**核心改进（`ModelManager.kt` / `ModelPicker.kt` / `MainViewModel.kt`）：**
+- **免解压直链优先 + 备用整包回退**：`COHERE_2_NANO`（~910 MB）与 `FIRERED_ASR2_CTC`（~740 MB）默认走 `hf-mirror.com` / `huggingface.co` 单文件直链，免去纯 Java bzip2 解压并避免 1.45 GB 磁盘峰值；新增短超时 `probeClient`（6–10 秒），直链全部不可达时自动回退 `gh-proxy.com` / GitHub `.tar.bz2` 整包。
+- **平滑可取消的真实解压进度**：用 `CountingInputStream` 按已读压缩字节单调汇报 `0%→99%`、已解出 MB、速度与 ETA；解压条改为确定性进度并区分「下载中 / 解压中」阶段；支持多流拼接（`decompressConcatenated = true`）、256 KB I/O 缓冲与协程取消检查。
+- **完整性与容错**：分片禁止超写、断流提前结束立即报错重试、合并前逐段精确校验字节数、有探测长度时强制精确匹配；新增解压前可用存储空间预检、解压后 `isInstalled` 校验、Zip Slip 路径穿越防护；解压失败自动清理损坏包，直链安装成功后清理旧版残留 `.tar.bz2` / `.part*`；卡片与 Toast 直接显示失败原因（`lastError`）。
+- **平滑升级**：若手机中保留有旧版字节完全一致的 `.tar.bz2`，直接走新版带进度解压，无需重下。
 
-> 直接 `./gradlew assembleDebug` 即可，**不需要改任何依赖**。
+### 2. 桌面悬浮球与面板全面翻新
+
+- **视觉统一**：新增原生 [`WaveSparkView`](app/src/main/java/com/example/bilitranscript/WaveSparkView.kt) 动态 8 芒声波星标；悬浮窗面板动态适配浅色 / 深色 / OLED 三套主题；移除旧版蓝青色 Drawable 残留。
+- **悬浮球与通知栏（`FloatingBallService.kt`）**：支持状态栏/刘海/导航栏安全区钳制、位置记忆、闲置微透明、屏幕旋转自适应；通知栏新增**展开面板 / 查看结果 / 取消 / 关闭**动作；暴露 `isRunning` 状态流，并在抽屉、设置页、首页 `+` 菜单中实时显示运行状态并支持一键开关。
+- **输入面板（`floating_panel.xml`）**：显示当前引擎徽标、剪贴板支持平台（B站/抖音/小红书/快手）一键提取卡片、粘贴/清空、错误提示条、主界面/关闭按钮及点击外部收起。
+- **进度浮窗（`floating_monitor.xml`）**：动态星标 + 实时阶段 + 已耗时计时器 + 圆角进度条 + **内联取消按钮**。
+- **结果面板（`floating_result.xml`）**：补齐标题/平台徽标/字数/时长/来源元信息、**纯文本 / 时间轴**切换、复制成功反馈、系统分享、**内联 TXT / SRT / MD 导出栏**（避免悬浮窗内弹出 `PopupMenu` 触发 `BadTokenException`）、自动复制偏好支持，并动态限制 `ScrollView` 高度（修复 XML `maxHeight` 对 `ScrollView` 无效的旧 Bug）。
 
 ---
 
-## 二、识别引擎：内置 SenseVoice + 轻/中/重三档可下载模型（v3 新）
+## v3.0.0 — Cohere Transcribe 2.0 Nano & Agent 风格 UI 重设计
 
-本 App 提供一个**内置保底引擎** + **三档可下载模型**（全部国内 ModelScope 高速源）：
-
-| 档位 | 引擎 | 体积 | 特点 | 安装成功率 |
-|---|---|---|---|---|
-| 内置 | **SenseVoice**（APK assets） | 230MB | 极快，干净人声好；保底不崩 | 100%（免下载） |
-| 轻档 | **Fun-ASR-Nano**（2025-12） | 252MB | 远场/高噪/BGM/口音大幅增强，速度依旧极快 | 98%（双镜像互备） |
-| 中档 | **Paraformer 三语**（中/英/粤） | 1GB（解压后约 245MB） | 工业级中文精度，自带标点 | 92%（单镜像整包） |
-| 重档 | **Qwen3-ASR 0.6B**（2026-03） | 941MB | LLM 听写，52 语言+22 方言，精度天花板 | 90%（单文件镜像+HF 备） |
-
-**切换引擎**：设置 → 模型管理库 → 液态玻璃下拉栏 → 点选（轻/中/重分组）。
-**长按任意模型**：查看约 50 字介绍、体积与「安装成功率」（= 从镜像源顺利拉取的把握，
-依据源可达性/速度/冗余评估，**与识别准确率无关**）。
-
-### 模型存储地址（重要）
-- **内置模型**（SenseVoice）：在 APK 内部 `app/src/main/assets/models/`，用户无需也无法直接访问。
-- **下载模型**：下载到 App 私有目录
-  `/data/data/com.example.bilitranscript/files/models/<模型id>/`
-  （需 root 或 `adb run-as` 才能查看；普通用户在 App 内管理即可）。
-
-### 下载通道（v3 升级）
-- **国内源**：全部模型走 ModelScope（魔搭）高速镜像，实测 4MB/s+。
-- **分段并行**：单文件最多 4 段 Range 并发拉取；每段独立指数退避重试，失败自动切镜像。
-- **断点续传**：`.part` 临时文件持久化，中断/杀进程后从断点继续。
-- **签名保鲜**：分段下载始终回源跟随 302 获取新签名（规避 HF 签名 1 小时过期）。
-- **tar.bz2 整包**：中档 Paraformer 为 k2-fsa 官方整包，下载后**自动解压**并清理冗余 fp32。
-- **导入压缩包**：支持 `.zip` 与 `.tar.bz2`（电脑下好后长按模型 → 导入；
-  项目 `model-packages/` 自带 whisper 系列压缩包可继续用）。
-
-> 选中的引擎未就绪时，自动回落内置 SenseVoice，绝不崩溃。
-> 注：旧版 Whisper medium/large-v3 已下架（hf-mirror 站方 LFS 故障 + HF 国内不可达），
-> 已安装的老模型文件仍在，可手动删除释放空间。
+- 升级 `sherpa-onnx` 至 `2.0.4-cohere2-static`（ORT 1.32.0 + ARM KleidiAI），支持 CPU / XNNPACK / NNAPI 后端与自动回退。
+- 接入 **Cohere Transcribe 2.0 Nano**（450M int8，支持 `auto` 语种与 Clean 去口水词 / Verbatim 双模式）与 **FireRedASR2 CTC**（中文方言/歌声）。
+- 重设计为浅色 / 深色 / OLED 三态 Agent 风格界面、全屏抽屉、底部悬浮 Composer、纯文本/时间轴双视图与搜索高亮。
+- 新增本地音视频离线转写、Room v2 时间轴持久化、Markdown/时间戳导出、GitHub Releases 应用内自更新（SHA-256 + `FileProvider`）。
+- 修复人声分离拼接错位、HE-AAC 重采样、OkHttp 泄漏、`av2bv` 新算法、缓存清理等问题，补充单元测试。
 
 ---
 
-## 三、人声分离（去背景音乐）—— 已内置，开箱即用
+## 当前识别模型清单
 
-这是「有音乐也清晰」的根本解法。本 App 现已**内置 GT-CRN 语音增强模型**
-（`app/src/main/assets/models/separation/gtcrn_simple.onnx`，约 0.5MB），编译即用、免下载。
+| 档位 | 模型 | 体积 | 通道策略 |
+|---|---|---|---|
+| 内置 | **SenseVoice Small** | 230 MB（APK 内置） | 免下载、保底回退 |
+| 中档（推荐） | **Cohere Transcribe 2 Nano** | 直链 ~910 MB / 整包 492 MB | `hf-mirror` / HF 直链优先，`gh-proxy` 整包回退 |
+| 轻档 | **Fun-ASR-Nano** | 252 MB | 双 ModelScope 国内镜像 |
+| 中档 | **FireRedASR2 CTC** | 直链 ~740 MB / 整包 496 MB | `hf-mirror` / HF 直链优先，`gh-proxy` 整包回退 |
+| 中档 | **Paraformer 三语** | 整包 ~1 GB（解压后 ~245 MB） | ModelScope 整包 + 实时解压进度 |
+| 重档 | **Qwen3-ASR 0.6B** | 941 MB | ModelScope + HF/hf-mirror 分段续传 |
 
-**用法**：设置 → 准确率 → 打开「人声分离（去背景音乐）」开关即可。
-识别前会先经 GT-CRN 剥离背景噪声 / 部分 BGM，再送 ASR，带音乐视频也能读准。
+## 模型存储地址
 
-**实现**（`VocalSeparator.kt`）：
-- 用 sherpa-onnx 自带的 `OfflineSpeechDenoiser`（GT-CRN 后端），无需额外依赖、无 native 冲突。
-- 长音频按 ~30s 分块 + 块间 0.5s 重叠交叉淡入淡出，防 OOM、消除拼接边界突变。
-- 多 worker 并行推理（最多 4 worker × 2 线程，按 CPU 核数自适应），长音频提速 ~3x。
-- 全程 try/catch：模型缺失或推理失败时**原样透传**，绝不崩溃，行为退化为不开分离。
+- **内置模型**（SenseVoice / Silero VAD / GT-CRN）：`app/src/main/assets/models/`
+- **下载模型**：`/data/data/com.example.bilitranscript/files/models/<模型id>/`
 
-> 说明：GT-CRN 是「语音增强」（去稳态噪声/部分 BGM），对纯强力伴奏不如 UVR 源分离彻底，
-> 但它超轻量、极快、零下载，是「直接开启」最稳的方案。
-> 官方 sherpa-onnx AAR（含本项目的 1.13.4）**不含** `OfflineSourceSeparator`（UVR/Demucs），
-> 故未采用源分离；如需更强效果需自编 sherpa native 或引入 onnxruntime（有冲突风险），暂不做。
+## 后续方向
 
----
-
-## 三·二、VAD 智能切句（v3 新增）—— 带音乐视频准确度的最大来源
-
-本 App 内置 **Silero VAD**（`app/src/main/assets/models/vad/silero_vad.onnx`，643KB），
-默认开启（设置 → 准确率 →「VAD 智能切句」）。识别前先按语音活动把音频切成语义段：
-
-| 收益 | 说明 |
-|---|---|
-| **砍掉幻觉文本** | 纯 BGM/静音段直接跳过——大模型在纯音乐段会"编歌词"，这是带音乐视频最大的准确度杀手 |
-| **逐句时间轴** | 每段带起止毫秒，**全部引擎**都能导出 SRT（此前只有官方字幕可以） |
-| **并行提速** | 非 LLM 引擎按 2 路并行逐段识别，长视频提速约 2x |
-| **保护重档** | Qwen3-ASR 段长被 VAD 限制在 30s 内，等价于自动分段防 OOM |
-
-管线顺序：**人声分离（可选）→ VAD 切句 → 分段识别**。先分离让 VAD 在更干净的人声上切得更准。
-相邻碎片段（间隔 <0.4s）自动合并；单段超 30s 自动再切；VAD 失败自动回落整段识别，绝不崩溃。
-
----
-
-## 三·三、性能调度（v3 新增，按设备自适应）
-
-以 **REDMI Turbo 5 Max**（天玑 9500s：1×3.73G + 3×3.30G + 4×2.40G 全大核 8 核，12/16GB RAM，UFS 4.1）为标杆调校：
-
-| 策略 | 说明 |
-|---|---|
-| **线程预算协调** | VAD 分段并行识别时，总并发 = 并行路数 × 引擎线程。引擎线程按路数自动降配，使 路数×线程 ≈ CPU 预算：8 核全大核机上为 4 线程 × 2 路 = 8，刚好打满不超载（争核反而更慢） |
-| **QWEN3 内存自适应** | 总 RAM ≥ 8GB 的设备（如本机 12/16GB）自动放开 Qwen3 **双路并行**分段识别，重档提速 ~2x；低内存设备（如 2-4GB 模拟器）保持单路防 OOM |
-| **线程默认值** | 识别线程默认 min(核数-1, 8)：本机 = 7，留 1 核给系统/UI |
-| **provider 策略** | 全引擎走 CPU。NNAPI 默认关：联发科 APU 的 NNAPI 路径在 onnxruntime 上不稳定且常常更慢；QNN 仅高通、RKNN 仅瑞芯微，本机均不适用 |
-| **人声分离并行** | GT-CRN 分块最多 4 worker × 2 线程 = 8，本机刚好打满 |
-| **UI 流畅度** | 历史列表 LazyColumn + 稳定 key；下载/识别进度 180-200ms 节流；全部重对象懒加载单例，启动只初始化 Room |
-
----
-
-## 四、字幕优先需要登录的情况
-
-部分视频的字幕需要 B站 登录才能取。设置页底部可填 **SESSDATA**（浏览器登录 B站 后从 Cookie 复制），
-留空则只取公开字幕、其余自动降级到语音识别。
-
----
-
-## 五、后续可继续做（本次未做）
-
-- VAD（Silero）切句：跳过纯音乐段、给 SenseVoice 也生成时间轴（从而支持 SenseVoice 导出 SRT）
-- LLM 文案润色（加标点/分段/摘要/翻译）：本地 Qwen(llama.cpp) 或云 API
+- 本地 / 云端 LLM 后处理（润色 / 摘要 / 翻译）
 - 说话人分离（diarization）
-- 多平台（抖音/快手/YouTube/小红书）
+- 拓展更多视频平台

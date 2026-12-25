@@ -128,11 +128,47 @@ class CoreEnhancementsTest {
         assertEquals(ids.size, ids.toSet().size)
         val cohere = ModelManager.CATALOG.first { it.id == "cohere-transcribe-2-nano" }
         assertEquals(AsrEngine.COHERE, cohere.engine)
-        assertTrue(cohere.extractTarBz2)
-        assertTrue(cohere.files.first().urls.size >= 2)
+        assertFalse(cohere.extractTarBz2)
+        assertEquals(3, cohere.files.size)
+        assertTrue(cohere.files.all { it.urls.size >= 2 })
+        assertEquals(1, cohere.archiveFallbackFiles.size)
+        assertTrue(cohere.archiveFallbackFiles.first().urls.size >= 2)
 
         val firered = ModelManager.CATALOG.first { it.id == "firered-asr2-ctc" }
         assertEquals(AsrEngine.FIRERED_CTC, firered.engine)
-        assertTrue(firered.extractTarBz2)
+        assertFalse(firered.extractTarBz2)
+        assertEquals(2, firered.files.size)
+        assertEquals(1, firered.archiveFallbackFiles.size)
+    }
+
+    @Test
+    fun modelDownloadValidation_requiresExactBytesWhenProbed() {
+        assertTrue(ModelManager.isDownloadedSizeValid(515_904_224L, 515_904_224L, 515_904_224L))
+        // 旧版 ±10% 容差会放行被截断的 tar.bz2；探测到精确大小后必须拒绝
+        assertFalse(ModelManager.isDownloadedSizeValid(500_000_000L, 515_904_224L, 515_904_224L))
+        assertFalse(ModelManager.isDownloadedSizeValid(0L, 515_904_224L, 515_904_224L))
+        // 未探测到精确大小时退回宽松容差
+        assertTrue(ModelManager.isDownloadedSizeValid(500_000_000L, 515_904_224L, -1L))
+        assertFalse(ModelManager.isDownloadedSizeValid(400_000_000L, 515_904_224L, -1L))
+    }
+
+    @Test
+    fun archiveEntryRelPath_normalizesPrefixAndRejectsTraversal() {
+        assertEquals(
+            "cohere-encoder.int8.onnx",
+            ModelManager.archiveEntryRelPath("./sherpa-onnx-cohere-transcribe-2.0-nano-int8/cohere-encoder.int8.onnx")
+        )
+        assertEquals(
+            "tokenizer/merges.txt",
+            ModelManager.archiveEntryRelPath("tokenizer/merges.txt")
+        )
+        assertEquals(
+            "tokens.txt",
+            ModelManager.archiveEntryRelPath("pkg/tokens.txt")
+        )
+        assertEquals(null, ModelManager.archiveEntryRelPath("pkg/test_wavs/0.wav"))
+        assertEquals(null, ModelManager.archiveEntryRelPath("pkg/._tokens.txt"))
+        assertEquals(null, ModelManager.archiveEntryRelPath("../evil.onnx"))
+        assertEquals(null, ModelManager.archiveEntryRelPath("pkg/../../evil.onnx"))
     }
 }

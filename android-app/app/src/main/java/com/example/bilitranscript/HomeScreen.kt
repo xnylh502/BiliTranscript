@@ -948,9 +948,10 @@ private fun AgentComposer(
                             leadingIcon = { LIcon(Icons.Rounded.AutoAwesome, P.brand, 19.dp) },
                             onClick = { plusMenu = false; onOpenModels() }
                         )
+                        val ballRunning by FloatingBallService.isRunning.collectAsStateWithLifecycle()
                         DropdownMenuItem(
-                            text = { Text("打开悬浮球", color = P.text, fontSize = 14.sp) },
-                            leadingIcon = { LIcon(Icons.Rounded.BubbleChart, P.text2, 19.dp) },
+                            text = { Text(if (ballRunning) "关闭悬浮球" else "打开悬浮球", color = if (ballRunning) P.err else P.text, fontSize = 14.sp) },
+                            leadingIcon = { LIcon(Icons.Rounded.BubbleChart, if (ballRunning) P.err else P.text2, 19.dp) },
                             onClick = { plusMenu = false; onLaunchFloatingBall() }
                         )
                     }

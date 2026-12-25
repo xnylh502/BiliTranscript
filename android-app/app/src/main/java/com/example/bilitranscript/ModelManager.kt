@@ -24,7 +24,11 @@ import okhttp3.Request
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
 import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FilterInputStream
+import java.io.IOException
+import java.io.InputStream
 import java.io.RandomAccessFile
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -70,21 +74,31 @@ data class AsrModelSpec(
     /** 成功率依据的一句话说明（如「双 ModelScope 国内镜像互备」）。 */
     val reliabilityNote: String = "",
     /** true = files 里唯一文件是 tar.bz2 整包（k2-fsa 官方发布格式），下载完成后自动解压。 */
-    val extractTarBz2: Boolean = false
+    val extractTarBz2: Boolean = false,
+    /** 可选的 tar.bz2 整包回退源（当免解压直链源全部不可达时自动回退到此整包并解压）。 */
+    val archiveFallbackFiles: List<ModelFileSpec> = emptyList(),
+    /** 整包解压后的预估字节数（仅用于磁盘空间校验；0 表示按压缩包 2.1x 估算）。 */
+    val unpackedSizeBytes: Long = 0L
 )
 
-/** 实时下载统计（用于 UI 显示）。 */
+/** 实时下载/解压统计（用于 UI 显示）。 */
 data class DownloadStats(
-    /** 当前下载速度（字节/秒），滑动平均。0 表示未知/启动期。 */
+    /** 当前阶段（如「下载中」「解压中」）。 */
+    val phase: String = "",
+    /** true = 当前处于本地压缩包解压阶段。 */
+    val isExtracting: Boolean = false,
+    /** 当前下载/解压速度（字节/秒），滑动平均。0 表示未知/启动期。 */
     val bytesPerSec: Long = 0L,
     /** 预计剩余秒数。-1 表示未知。 */
     val etaSec: Long = -1L,
-    /** 当前正在使用的镜像域名。 */
+    /** 当前正在使用的镜像域名或状态说明。 */
     val mirror: String = "",
-    /** 完整文件总字节数。 */
+    /** 完整文件总字节数（解压阶段为压缩包字节数）。 */
     val totalBytes: Long = 0L,
-    /** 已下载字节数。 */
-    val doneBytes: Long = 0L
+    /** 已完成字节数（解压阶段为已读压缩字节数）。 */
+    val doneBytes: Long = 0L,
+    /** 解压阶段已写出的解压后字节数。 */
+    val outputBytes: Long = 0L
 )
 
 /** 模型在本机的状态 */
@@ -93,8 +107,10 @@ data class ModelStatus(
     val installed: Boolean,
     val downloading: Boolean,
     val progress: Float,
-    /** 当前下载的实时统计；未在下载时为 null。 */
-    val stats: DownloadStats? = null
+    /** 当前下载/解压的实时统计；未在下载时为 null。 */
+    val stats: DownloadStats? = null,
+    /** 最近一次下载/解压/导入失败的具体原因（成功或开始重试时清空）。 */
+    val lastError: String? = null
 )
 
 // =============================================================================
@@ -144,6 +160,12 @@ class ModelManager(private val context: Context) {
         .pingInterval(20, TimeUnit.SECONDS) // HTTP/2 PING：保持长连接，防 NAT 杀链
         .build()
 
+    private val probeClient: OkHttpClient = client.newBuilder()
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .callTimeout(10, TimeUnit.SECONDS)
+        .build()
+
     // 初始状态不含文件 IO（构造可能在主线程，避免启动卡顿）；
     // 真实安装状态由首次 refresh()（ViewModel init 的 IO 协程里调用）填充。
     private val _statuses = MutableStateFlow(CATALOG.map {
@@ -157,6 +179,8 @@ class ModelManager(private val context: Context) {
 
     fun specById(id: String): AsrModelSpec? = CATALOG.firstOrNull { it.id == id }
 
+    fun lastErrorOf(specId: String): String? = _statuses.value.firstOrNull { it.spec.id == specId }?.lastError
+
     /** 选中的模型若未安装，回落到内置 SenseVoice。 */
     fun resolveUsable(selectedId: String): AsrModelSpec {
         val spec = specById(selectedId) ?: BUNDLED_SENSEVOICE
@@ -167,10 +191,10 @@ class ModelManager(private val context: Context) {
 
     fun modelDir(spec: AsrModelSpec): File = File(modelsRoot(), spec.id)
 
-    /** 取消正在进行的模型下载（保留已下载的 .part* 分段以便下次断点续传）。 */
+    /** 取消正在进行的模型下载或解压（下载阶段保留 .part* 分段以便断点续传）。 */
     fun cancelDownload(specId: String) {
         activeDownloads.remove(specId)?.cancel()
-        setDownloading(specId, false, 0f, null)
+        setDownloading(specId, false, 0f, null, clearError = true)
     }
 
     /** 计算模型目录当前占用的磁盘字节数（不含内置模型）。 */
@@ -271,28 +295,140 @@ class ModelManager(private val context: Context) {
      * @return 成功 true
      */
     suspend fun download(spec: AsrModelSpec): Boolean = withContext(Dispatchers.IO) {
-        if (spec.bundled || spec.files.isEmpty()) return@withContext true
+        if (spec.bundled || (spec.files.isEmpty() && spec.archiveFallbackFiles.isEmpty())) return@withContext true
+        if (activeDownloads[spec.id]?.isActive == true) {
+            Log.w(TAG, "${spec.id} 已在下载或解压中，忽略重复请求")
+            return@withContext false
+        }
         val myJob = coroutineContext[kotlinx.coroutines.Job]
         if (myJob != null) activeDownloads[spec.id] = myJob
         val dir = modelDir(spec).apply { mkdirs() }
-        setDownloading(spec.id, true, 0f, DownloadStats())
-
-        val total = spec.files.sumOf { it.sizeBytes }.coerceAtLeast(1L)
-        // ticker 是全局 done 字节的唯一真相（跨文件 + 跨段累加）
-        val ticker = DownloadTicker(spec.id, total)
+        setDownloading(spec.id, true, 0f, DownloadStats(phase = "准备中"), clearError = true)
 
         try {
-            for (fs in spec.files) {
-                // 1) 探测与解析：按延迟排序镜像 + 探测精确字节数
-                val (resolvedUrls, actualSize) = probeMirrorsAndResolve(fs.urls, fs.sizeBytes)
-                val mirror = resolvedUrls.firstOrNull()?.let { hostOf(it) } ?: ""
-                updateStats(spec.id) { it.copy(totalBytes = total, mirror = mirror) }
-                if (actualSize > 0 && actualSize != fs.sizeBytes) {
-                    ticker.adjustTotal(actualSize - fs.sizeBytes)
+            // 若用户从旧版升级且本地已有字节完全一致的备用 tar.bz2 整包，直接走带进度的解压；损坏则删除并重新拉取。
+            val existingFallbackArchive = spec.archiveFallbackFiles.firstOrNull()?.let { fs ->
+                val f = File(dir, fs.filename)
+                if (f.isFile && fs.sizeBytes > 0 && f.length() == fs.sizeBytes) fs to f else null
+            }
+            if (existingFallbackArchive != null && !isInstalled(spec)) {
+                val (fs, archive) = existingFallbackArchive
+                Log.i(TAG, "检测到完整本地整包 ${fs.filename}，直接解压（支持进度与取消）")
+                val extractedOk = tryExtractLocalArchive(spec, archive, dir, deleteOnFailure = true)
+                if (extractedOk) {
+                    refresh()
+                    return@withContext true
                 }
+            }
 
-                // 2) 拉取文件；多段并行优先，失败降级到单流
-                var ok = downloadFileParallel(
+            // 主通道：直接下载 spec.files（免解压直链，或显式整包）
+            val primaryOk = try {
+                downloadFileSet(spec, spec.files, dir, isTarBz2Archive = spec.extractTarBz2)
+                true
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (spec.archiveFallbackFiles.isEmpty()) throw e
+                Log.w(TAG, "${spec.id} 主通道下载失败（${e.message}），自动回退到备用整包源…")
+                setDownloading(
+                    spec.id,
+                    true,
+                    0f,
+                    DownloadStats(phase = "切换备用整包", mirror = "回退 gh-proxy…")
+                )
+                false
+            }
+
+            if (!primaryOk) {
+                // 备用通道：gh-proxy / GitHub tar.bz2 整包 + 带真实进度的可取消解压
+                downloadFileSet(spec, spec.archiveFallbackFiles, dir, isTarBz2Archive = true)
+            } else if (!spec.extractTarBz2 && spec.archiveFallbackFiles.isNotEmpty()) {
+                // 直链安装成功后清理旧版遗留的 tar.bz2 / .part*，避免多占 500MB
+                cleanupStaleArchiveFiles(dir, spec.archiveFallbackFiles)
+            }
+
+            if (!isInstalled(spec)) {
+                throw RuntimeException("模型文件校验不完整，请重试或手动导入压缩包")
+            }
+            refresh()
+            true
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            Log.i(TAG, "模型下载/解压已取消: ${spec.id}")
+            refresh()
+            throw e
+        } catch (e: Exception) {
+            val msg = e.message?.takeIf { it.isNotBlank() } ?: "未知错误"
+            Log.e(TAG, "下载/解压失败: $msg", e)
+            LogSink.logError(
+                bvid = null,
+                stage = "download",
+                message = "${spec.id}: $msg",
+                throwable = e
+            )
+            modelDir(spec).listFiles()?.forEach { f ->
+                // 清理半成品 tmp 文件；保留完整/续传用的 .part* 分段
+                if (!f.name.contains(PART_SUFFIX) && f.name.endsWith(".tmp")) f.delete()
+            }
+            setError(spec.id, msg)
+            refresh()
+            false
+        } finally {
+            activeDownloads.remove(spec.id)
+            setDownloading(spec.id, false, 0f, null, clearError = false)
+        }
+    }
+
+    /** 拉取一组模型文件；若为 tar.bz2 整包则在拉取完后自动带进度解压并校验证实安装。 */
+    private suspend fun downloadFileSet(
+        spec: AsrModelSpec,
+        files: List<ModelFileSpec>,
+        dir: File,
+        isTarBz2Archive: Boolean
+    ) {
+        if (files.isEmpty()) throw RuntimeException("未配置可用下载地址")
+        val total = files.sumOf { it.sizeBytes }.coerceAtLeast(1L)
+        val estimatedUnpacked = if (isTarBz2Archive) {
+            spec.unpackedSizeBytes.takeIf { it > 0 } ?: (total * 21L / 10L)
+        } else 0L
+        val alreadyOnDisk = files.sumOf { fs ->
+            val f = File(dir, fs.filename)
+            val finalLen = if (f.isFile) f.length() else 0L
+            val partLen = dir.listFiles()?.filter { it.isFile && it.name.startsWith("${fs.filename}$PART_SUFFIX") }
+                ?.sumOf { it.length() } ?: 0L
+            (finalLen + partLen).coerceAtMost(fs.sizeBytes.coerceAtLeast(0L))
+        }
+        val neededBytes = (total - alreadyOnDisk).coerceAtLeast(0L) + estimatedUnpacked + DISK_SAFETY_MARGIN_BYTES
+        ensureEnoughDiskSpace(dir, neededBytes)
+
+        val ticker = DownloadTicker(spec.id, total)
+        val resolvedSizes = HashMap<String, Long>()
+
+        for (fs in files) {
+            currentCoroutineContext().ensureActive()
+            val fastFail = !isTarBz2Archive && spec.archiveFallbackFiles.isNotEmpty()
+            val (resolvedUrls, actualSize, anyReachable) = probeMirrorsAndResolve(fs.urls, fs.sizeBytes)
+            if (fastFail && !anyReachable) {
+                throw RuntimeException("直链镜像不可达，准备切换备用整包")
+            }
+            val mirror = resolvedUrls.firstOrNull()?.let { hostOf(it) } ?: ""
+            resolvedSizes[fs.filename] = actualSize
+            updateStats(spec.id) { it.copy(phase = "下载中", isExtracting = false, totalBytes = total, mirror = mirror) }
+            if (actualSize > 0 && actualSize != fs.sizeBytes) {
+                ticker.adjustTotal(actualSize - fs.sizeBytes)
+            }
+
+            // 全部镜像探测均失败时快速报错（免解压直链可立即切换备用整包）
+            val finalFile = File(dir, fs.filename)
+            val alreadyComplete = finalFile.exists() && isDownloadedSizeValid(finalFile.length(), fs.sizeBytes, actualSize)
+            var ok = if (alreadyComplete) {
+                Log.i(TAG, "${fs.filename} 已存在且大小完整，跳过")
+                ticker.add(finalFile.length())
+                ticker.maybeTick(force = true) { done, speed, eta ->
+                    pushDownloadProgressFromValues(spec.id, ticker.totalBytes, done, speed, eta)
+                }
+                true
+            } else {
+                downloadFileParallel(
                     spec = spec,
                     fs = fs,
                     dir = dir,
@@ -301,61 +437,142 @@ class ModelManager(private val context: Context) {
                     total = total,
                     ticker = ticker
                 )
-                if (!ok) {
-                    Log.w(TAG, "${fs.filename} 多段 Range 下载失败，尝试单流连续下载兜底...")
-                    ok = downloadSingleStream(spec, fs, dir, resolvedUrls, ticker)
-                }
-                if (!ok) {
-                    throw RuntimeException("下载文件 ${fs.filename} 失败（所有镜像与下载通道均失败）")
-                }
-                LogSink.logDownload(
-                    modelId = spec.id,
-                    fileName = fs.filename,
-                    mirror = mirror,
-                    bytesTotal = fs.sizeBytes,
-                    bytesDone = fs.sizeBytes,
-                    success = true
-                )
             }
+            if (!ok) {
+                Log.w(TAG, "${fs.filename} 多段 Range 下载失败，尝试单流连续下载兜底...")
+                ok = downloadSingleStream(spec, fs, dir, resolvedUrls, actualSize, ticker)
+            }
+            if (!ok) {
+                throw RuntimeException("下载文件 ${fs.filename} 失败（所有镜像均不可达或连接中断）")
+            }
+            LogSink.logDownload(
+                modelId = spec.id,
+                fileName = fs.filename,
+                mirror = mirror,
+                bytesTotal = actualSize.takeIf { it > 0 } ?: fs.sizeBytes,
+                bytesDone = actualSize.takeIf { it > 0 } ?: fs.sizeBytes,
+                success = true
+            )
+        }
 
-            // 3) tar.bz2 整包模型：全部下载完成后自动解压到模型目录
-            if (spec.extractTarBz2) {
-                val fs = spec.files.first()
-                val archive = File(dir, fs.filename)
-                if (!archive.exists()) throw RuntimeException("模型包缺失: ${fs.filename}")
-                Log.i(TAG, "下载完成，开始解压模型包 ${fs.filename} ...")
-                setDownloading(
-                    spec.id, true, 0.99f,
-                    DownloadStats(mirror = "正在解压模型包…", totalBytes = total, doneBytes = total)
-                )
-                extractTarBz2(archive, dir)
+        if (isTarBz2Archive) {
+            val fs = files.first()
+            val archive = File(dir, fs.filename)
+            if (!archive.exists()) throw RuntimeException("模型包缺失: ${fs.filename}")
+            val expectedSize = resolvedSizes[fs.filename] ?: fs.sizeBytes
+            if (!isDownloadedSizeValid(archive.length(), fs.sizeBytes, expectedSize)) {
                 archive.delete()
-                pruneRedundantFp32(dir)
-                Log.i(TAG, "模型包解压完成")
+                throw RuntimeException("模型包大小异常（已自动清理，请重试下载）")
             }
-            refresh()
-            true
+            extractArchiveWithProgress(spec, archive, dir, deleteOnFailure = true)
+        }
+    }
+
+    private suspend fun tryExtractLocalArchive(
+        spec: AsrModelSpec,
+        archive: File,
+        dir: File,
+        deleteOnFailure: Boolean
+    ): Boolean = try {
+        extractArchiveWithProgress(spec, archive, dir, deleteOnFailure)
+        true
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.w(TAG, "复用本地整包解压失败（${e.message}），已清理后改为重新下载")
+        false
+    }
+
+    private suspend fun extractArchiveWithProgress(
+        spec: AsrModelSpec,
+        archive: File,
+        dir: File,
+        deleteOnFailure: Boolean
+    ) {
+        val archiveBytes = archive.length().coerceAtLeast(1L)
+        val estimatedUnpacked = spec.unpackedSizeBytes.takeIf { it > 0 } ?: (archiveBytes * 21L / 10L)
+        ensureEnoughDiskSpace(dir, estimatedUnpacked + DISK_SAFETY_MARGIN_BYTES)
+
+        val cancelCtx = currentCoroutineContext()
+        val startedAt = System.currentTimeMillis()
+        var lastEmit = 0L
+
+        Log.i(TAG, "开始解压模型包 ${archive.name} (${archiveBytes / 1024 / 1024} MB) ...")
+        setDownloading(
+            spec.id, true, 0f,
+            DownloadStats(
+                phase = "解压中",
+                isExtracting = true,
+                mirror = "正在解压模型包…",
+                totalBytes = archiveBytes,
+                doneBytes = 0L,
+                outputBytes = 0L
+            )
+        )
+
+        try {
+            extractTarBz2(
+                archive = archive,
+                destDir = dir,
+                onCancelCheck = { cancelCtx.ensureActive() }
+            ) { compressedRead, uncompressedWritten ->
+                val now = System.currentTimeMillis()
+                if (now - lastEmit < 200L && compressedRead < archiveBytes) return@extractTarBz2
+                lastEmit = now
+                val done = compressedRead.coerceIn(0L, archiveBytes)
+                val progress = (done.toFloat() / archiveBytes).coerceIn(0f, 0.99f)
+                val elapsedMs = (now - startedAt).coerceAtLeast(1L)
+                val speedBps = (done.toDouble() / elapsedMs * 1000.0).toLong()
+                val eta = if (speedBps > 1024) ((archiveBytes - done).coerceAtLeast(0L) / speedBps) else -1L
+                setDownloading(
+                    spec.id,
+                    true,
+                    progress,
+                    DownloadStats(
+                        phase = "解压中",
+                        isExtracting = true,
+                        bytesPerSec = speedBps,
+                        etaSec = eta,
+                        mirror = "已解出 ${uncompressedWritten / 1024 / 1024} MB",
+                        totalBytes = archiveBytes,
+                        doneBytes = done,
+                        outputBytes = uncompressedWritten
+                    )
+                )
+            }
+            pruneRedundantFp32(dir)
+            if (!isInstalled(spec)) {
+                throw RuntimeException("解压完成但缺少必要模型文件，压缩包可能不完整")
+            }
+            archive.delete()
+            Log.i(TAG, "模型包解压并校验完成: ${archive.name}")
         } catch (e: kotlinx.coroutines.CancellationException) {
-            Log.i(TAG, "模型下载已取消（保留断点续传分段）: ${spec.id}")
-            refresh()
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "下载失败: ${e.message}", e)
-            LogSink.logError(
-                bvid = null,
-                stage = "download",
-                message = "${spec.id}: ${e.message}",
-                throwable = e
-            )
-            modelDir(spec).listFiles()?.forEach { f ->
-                // 清理半成品 final / tmp 文件，但保留 .part* 用于下次续传
-                if (!f.name.contains(PART_SUFFIX) && f.name.endsWith(".tmp")) f.delete()
+            if (deleteOnFailure) {
+                Log.w(TAG, "解压失败，删除损坏压缩包避免死循环重试: ${archive.name}")
+                archive.delete()
             }
-            refresh()
-            false
-        } finally {
-            activeDownloads.remove(spec.id)
-            setDownloading(spec.id, false, 0f, null)
+            throw RuntimeException("模型包解压失败：${e.message ?: "压缩包可能已损坏"}", e)
+        }
+    }
+
+    private fun ensureEnoughDiskSpace(dir: File, requiredBytes: Long) {
+        if (requiredBytes <= 0L) return
+        val usable = dir.usableSpace
+        if (usable in 1 until requiredBytes) {
+            val needMb = (requiredBytes / 1024 / 1024).coerceAtLeast(1L)
+            val freeMb = (usable / 1024 / 1024).coerceAtLeast(0L)
+            throw RuntimeException("存储空间不足（需约 ${needMb}MB，当前可用 ${freeMb}MB）")
+        }
+    }
+
+    private fun cleanupStaleArchiveFiles(dir: File, fallbackFiles: List<ModelFileSpec>) {
+        val prefixes = fallbackFiles.map { it.filename }
+        dir.listFiles()?.forEach { f ->
+            if (f.isFile && prefixes.any { f.name == it || f.name.startsWith("$it$PART_SUFFIX") || f.name == "$it.tmp" }) {
+                f.delete()
+            }
         }
     }
 
@@ -363,25 +580,47 @@ class ModelManager(private val context: Context) {
 
     suspend fun importFromArchive(spec: AsrModelSpec, uri: Uri): Boolean = withContext(Dispatchers.IO) {
         if (spec.bundled) return@withContext true
+        if (activeDownloads[spec.id]?.isActive == true) {
+            return@withContext false
+        }
+        val myJob = coroutineContext[kotlinx.coroutines.Job]
+        if (myJob != null) activeDownloads[spec.id] = myJob
         val dir = modelDir(spec)
-        setDownloading(spec.id, true, 0f, DownloadStats())
+        setDownloading(spec.id, true, 0f, DownloadStats(phase = "解压中", isExtracting = true), clearError = true)
         val totalSize = querySize(uri)
+        val cancelCtx = currentCoroutineContext()
+        val startedAt = System.currentTimeMillis()
+        var lastEmit = 0L
         try {
             dir.deleteRecursively()
             dir.mkdirs()
             val resolver = context.contentResolver
             val displayName = queryDisplayName(uri)
             val input = resolver.openInputStream(uri) ?: throw RuntimeException("无法打开所选文件")
-            var extracted = 0
             val isTarBz2 = displayName.endsWith(".tar.bz2", true) || displayName.endsWith(".tbz2", true) ||
                     displayName.endsWith(".bz2", true)
-            if (isTarBz2) {
-                extracted = extractTarBz2Stream(input, dir, totalSize) { done ->
-                    reportImportProgress(spec.id, done, totalSize)
+            val onProgress: (Long, Long) -> Unit = { compressedRead, outputBytes ->
+                val now = System.currentTimeMillis()
+                if (now - lastEmit >= 200L || (totalSize > 0 && compressedRead >= totalSize)) {
+                    lastEmit = now
+                    reportImportProgress(spec.id, compressedRead, totalSize, outputBytes, now - startedAt)
                 }
-            } else {
-                extracted = extractZipStream(input, dir, totalSize) { done ->
-                    reportImportProgress(spec.id, done, totalSize)
+            }
+            val extracted = input.use { stream ->
+                if (isTarBz2) {
+                    extractTarBz2Stream(
+                        input = stream,
+                        destDir = dir,
+                        onCancelCheck = { cancelCtx.ensureActive() },
+                        onProgress = onProgress
+                    )
+                } else {
+                    extractZipStream(
+                        input = stream,
+                        destDir = dir,
+                        onCancelCheck = { cancelCtx.ensureActive() },
+                        onProgress = onProgress
+                    )
                 }
             }
             if (extracted == 0) throw RuntimeException("压缩包里没有可用的模型文件")
@@ -394,47 +633,103 @@ class ModelManager(private val context: Context) {
             refresh()
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "导入失败: ${e.message}", e)
+            val msg = e.message?.takeIf { it.isNotBlank() } ?: "压缩包格式不支持或已损坏"
+            Log.e(TAG, "导入失败: $msg", e)
             dir.deleteRecursively()
+            setError(spec.id, "导入失败：$msg")
             refresh()
             false
         } finally {
-            setDownloading(spec.id, false, 0f, null)
+            activeDownloads.remove(spec.id)
+            setDownloading(spec.id, false, 0f, null, clearError = false)
         }
     }
 
-    /** 导入进度：按「已解压字节 / 压缩包大小」近似估算（解压率 > 1 时钳到 99%）。 */
-    private fun reportImportProgress(specId: String, done: Long, totalSize: Long) {
-        if (totalSize <= 0) return
+    /** 导入进度：按真实「已读压缩字节 / 压缩包大小」计算，单调推进 0%→99%。 */
+    private fun reportImportProgress(
+        specId: String,
+        compressedRead: Long,
+        totalSize: Long,
+        outputBytes: Long,
+        elapsedMs: Long
+    ) {
+        val safeElapsed = elapsedMs.coerceAtLeast(1L)
+        val speedBps = (compressedRead.toDouble() / safeElapsed * 1000.0).toLong()
+        val progress = if (totalSize > 0) (compressedRead.toFloat() / totalSize).coerceIn(0f, 0.99f) else 0f
+        val eta = if (totalSize > 0 && speedBps > 1024) ((totalSize - compressedRead).coerceAtLeast(0L) / speedBps) else -1L
         setDownloading(
-            specId, true,
-            (done.toFloat() / totalSize).coerceIn(0f, 0.99f),
-            DownloadStats(totalBytes = totalSize, doneBytes = done.coerceAtMost(totalSize))
+            specId,
+            true,
+            progress,
+            DownloadStats(
+                phase = "解压中",
+                isExtracting = true,
+                bytesPerSec = speedBps,
+                etaSec = eta,
+                mirror = "已解出 ${outputBytes / 1024 / 1024} MB",
+                totalBytes = totalSize.coerceAtLeast(0L),
+                doneBytes = if (totalSize > 0) compressedRead.coerceAtMost(totalSize) else compressedRead,
+                outputBytes = outputBytes
+            )
         )
+    }
+
+    /** 记录底层输入流已读取的压缩字节数，用于精确汇报解压进度（0%→100%）。 */
+    private class CountingInputStream(delegate: InputStream) : FilterInputStream(delegate) {
+        @Volatile
+        var bytesRead: Long = 0L
+            private set
+
+        override fun read(): Int {
+            val b = super.read()
+            if (b >= 0) bytesRead++
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val n = super.read(b, off, len)
+            if (n > 0) bytesRead += n.toLong()
+            return n
+        }
+
+        override fun skip(n: Long): Long {
+            val skipped = super.skip(n)
+            if (skipped > 0) bytesRead += skipped
+            return skipped
+        }
     }
 
     /**
      * 流式解压 zip。路径规则与 [extractTarBz2Stream] 一致：剥掉单层顶层目录、保留子目录结构、
      * 跳过 macOS 元数据（._*）与 test_wavs。返回提取的文件数。
      */
-    private fun extractZipStream(input: java.io.InputStream, destDir: File, totalSize: Long, onProgress: (Long) -> Unit): Int {
+    private fun extractZipStream(
+        input: InputStream,
+        destDir: File,
+        onCancelCheck: () -> Unit = {},
+        onProgress: (compressedRead: Long, uncompressedWritten: Long) -> Unit
+    ): Int {
         var extracted = 0
-        var done = 0L
-        ZipInputStream(BufferedInputStream(input)).use { zis ->
+        var outputBytes = 0L
+        val counting = CountingInputStream(input)
+        val destPrefix = destDir.canonicalPath.let { if (it.endsWith(File.separator)) it else it + File.separator }
+        ZipInputStream(BufferedInputStream(counting, EXTRACT_IO_BUFFER_BYTES)).use { zis ->
             var entry = zis.nextEntry
+            val buf = ByteArray(128 * 1024)
             while (entry != null) {
+                onCancelCheck()
                 val rel = archiveEntryRelPath(entry.name)
                 if (!entry.isDirectory && rel != null) {
                     val outFile = File(destDir, rel)
-                    if (outFile.canonicalPath.startsWith(destDir.canonicalPath)) {
+                    if (outFile.canonicalPath.startsWith(destPrefix)) {
                         outFile.parentFile?.mkdirs()
-                        outFile.outputStream().use { out ->
-                            val buf = ByteArray(64 * 1024)
+                        BufferedOutputStream(outFile.outputStream(), 128 * 1024).use { out ->
                             var n: Int
                             while (zis.read(buf).also { n = it } != -1) {
+                                onCancelCheck()
                                 out.write(buf, 0, n)
-                                done += n
-                                onProgress(done)
+                                outputBytes += n
+                                onProgress(counting.bytesRead, outputBytes)
                             }
                         }
                         extracted++
@@ -444,37 +739,46 @@ class ModelManager(private val context: Context) {
                 entry = zis.nextEntry
             }
         }
+        onProgress(counting.bytesRead, outputBytes)
         return extracted
     }
 
     /**
      * 流式解压 tar.bz2（k2-fsa 官方模型整包格式）。返回提取的文件数。
-     * 规则：剥掉单层顶层目录（如 `sherpa-onnx-xxx/`）、保留 tokenizer/ 等子目录结构、
-     * 跳过 macOS 元数据（._*）与 test_wavs。
+     * 支持多流拼接（pbzip2 / lbzip2）、实时压缩字节进度与协程取消检查。
      */
-    private fun extractTarBz2Stream(input: java.io.InputStream, destDir: File, totalSize: Long, onProgress: (Long) -> Unit): Int {
+    private fun extractTarBz2Stream(
+        input: InputStream,
+        destDir: File,
+        onCancelCheck: () -> Unit = {},
+        onProgress: (compressedRead: Long, uncompressedWritten: Long) -> Unit
+    ): Int {
         var extracted = 0
-        var done = 0L
-        var lastReport = 0L
-        TarArchiveInputStream(BZip2CompressorInputStream(BufferedInputStream(input))).use { tar ->
+        var outputBytes = 0L
+        val counting = CountingInputStream(input)
+        val destPrefix = destDir.canonicalPath.let { if (it.endsWith(File.separator)) it else it + File.separator }
+        TarArchiveInputStream(
+            BZip2CompressorInputStream(
+                BufferedInputStream(counting, EXTRACT_IO_BUFFER_BYTES),
+                true // decompressConcatenated：兼容 pbzip2 / lbzip2 生成的多流 bz2
+            )
+        ).use { tar ->
             var entry = tar.nextEntry
+            val buf = ByteArray(EXTRACT_IO_BUFFER_BYTES)
             while (entry != null) {
+                onCancelCheck()
                 val rel = archiveEntryRelPath(entry.name)
                 if (!entry.isDirectory && rel != null) {
                     val outFile = File(destDir, rel)
-                    // 防路径穿越
-                    if (outFile.canonicalPath.startsWith(destDir.canonicalPath)) {
+                    if (outFile.canonicalPath.startsWith(destPrefix)) {
                         outFile.parentFile?.mkdirs()
-                        outFile.outputStream().use { out ->
-                            val buf = ByteArray(128 * 1024)
+                        BufferedOutputStream(outFile.outputStream(), EXTRACT_IO_BUFFER_BYTES).use { out ->
                             var n: Int
                             while (tar.read(buf).also { n = it } != -1) {
+                                onCancelCheck()
                                 out.write(buf, 0, n)
-                                done += n
-                                if (done - lastReport >= 8 * 1024 * 1024) {
-                                    lastReport = done
-                                    onProgress(done)
-                                }
+                                outputBytes += n
+                                onProgress(counting.bytesRead, outputBytes)
                             }
                         }
                         extracted++
@@ -483,29 +787,8 @@ class ModelManager(private val context: Context) {
                 entry = tar.nextEntry
             }
         }
-        onProgress(done)
+        onProgress(counting.bytesRead, outputBytes)
         return extracted
-    }
-
-    /**
-     * 归档内路径 → 模型目录内相对路径：
-     * 剥掉单层顶层包名目录（k2-fsa 整包约定）；`tokenizer/` 开头的子目录路径与平铺文件原样保留；
-     * 跳过目录项、macOS 元数据（._*）、test_wavs 与隐藏文件。不可用时返回 null。
-     */
-    private fun archiveEntryRelPath(rawName: String): String? {
-        val name = rawName.trimStart('/')
-        if (name.isEmpty() || name.endsWith("/")) return null
-        val rel = when {
-            !name.contains('/') -> name
-            name.startsWith("tokenizer/") -> name  // 已是目标子目录结构（平铺 zip），原样保留
-            else -> name.substringAfter('/')       // k2-fsa 单层顶层包名目录，剥掉
-        }
-        if (rel.isEmpty()) return null
-        val firstSeg = rel.substringBefore('/')
-        if (firstSeg == "test_wavs") return null
-        val base = File(rel).name
-        if (base.startsWith("._") || base.startsWith(".")) return null
-        return rel
     }
 
     /** 解压/导入后清理：同目录若有 `X.int8.onnx` 又有 fp32 的 `X.onnx`，删 fp32 版省空间。 */
@@ -520,9 +803,14 @@ class ModelManager(private val context: Context) {
     }
 
     /** 就地解压模型目录里的 tar.bz2 整包（下载通道的解压步骤）。 */
-    private fun extractTarBz2(archive: File, destDir: File) {
+    private fun extractTarBz2(
+        archive: File,
+        destDir: File,
+        onCancelCheck: () -> Unit = {},
+        onProgress: (compressedRead: Long, uncompressedWritten: Long) -> Unit = { _, _ -> }
+    ) {
         archive.inputStream().use { input ->
-            val n = extractTarBz2Stream(input, destDir, archive.length()) { }
+            val n = extractTarBz2Stream(input, destDir, onCancelCheck, onProgress)
             if (n == 0) throw RuntimeException("模型包解压失败：未提取到文件")
         }
     }
@@ -549,6 +837,14 @@ class ModelManager(private val context: Context) {
 
         /** 段完成后增量计数。 */
         fun add(deltaBytes: Long) = globalDone.addAndGet(deltaBytes)
+
+        /** 单流兜底前重置进度，避免沿用失败的分段计数跳到 100%。 */
+        fun resetForSingleStream(fileExpectedBytes: Long) {
+            globalDone.set(0L)
+            if (fileExpectedBytes > 0) totalBytes = fileExpectedBytes
+            wallStart = System.currentTimeMillis()
+            lastEmitAt = 0L
+        }
 
         /** 探测到文件真实大小与声明不符时修正总量。 */
         fun adjustTotal(deltaBytes: Long) {
@@ -585,9 +881,9 @@ class ModelManager(private val context: Context) {
         // 文件名可能带子目录（如 Qwen3 的 tokenizer/merges.txt），先建父目录
         finalFile.parentFile?.mkdirs()
 
-        // 已有完整文件（按可接受大小判定）就直接跳过
-        if (finalFile.exists() && isSizeAcceptable(finalFile.length(), fs.sizeBytes)) {
-            Log.i(TAG, "${fs.filename} 已存在且大小可接受，跳过")
+        // 已有完整文件（有精确大小时严格比对）就直接跳过
+        if (finalFile.exists() && isDownloadedSizeValid(finalFile.length(), fs.sizeBytes, actualSize)) {
+            Log.i(TAG, "${fs.filename} 已存在且大小完整，跳过")
             ticker.add(finalFile.length())
             ticker.maybeTick(force = true) { done, speed, eta ->
                 pushDownloadProgressFromValues(spec.id, ticker.totalBytes, done, speed, eta)
@@ -595,15 +891,21 @@ class ModelManager(private val context: Context) {
             return true
         }
 
-        // 任何已有段文件长度都视作「段续传」起点
+        // 清理可能超长的异常旧分段，防止续传写出损坏文件
         val chunks = planChunks(actualSize)
         Log.i(TAG, "${fs.filename} 切分为 ${chunks.size} 段 (size=$actualSize)")
 
-        // 已有段字节总和（只在调用 downloadChunk* 之前加一次，避免段内部再加一次重复）
         var alreadyDone = 0L
         for (chunk in chunks) {
             val part = chunkFile(dir, fs.filename, chunk.index)
-            if (part.exists()) alreadyDone += part.length().coerceAtMost(chunk.length)
+            if (part.exists()) {
+                if (part.length() > chunk.length) {
+                    Log.w(TAG, "发现异常超长分段 ${part.name} (${part.length()} > ${chunk.length})，删除重下")
+                    part.delete()
+                } else {
+                    alreadyDone += part.length()
+                }
+            }
         }
         if (alreadyDone > 0) ticker.add(alreadyDone)
 
@@ -624,14 +926,22 @@ class ModelManager(private val context: Context) {
         }
 
         if (results.all { it }) {
-            // 合并所有段文件 → finalFile
-            mergeChunks(dir, fs.filename, chunks.size)
-            if (!isSizeAcceptable(finalFile.length(), fs.sizeBytes)) {
-                Log.w(TAG, "${fs.filename} 合并后大小不符 (got ${finalFile.length()} expected≈${fs.sizeBytes})")
+            // 合并所有段文件 → finalFile（严格校验每一段长度）
+            try {
+                mergeChunks(dir, fs.filename, chunks)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "${fs.filename} 合并失败: ${e.message}")
+                finalFile.delete()
+                return false
+            }
+            if (!isDownloadedSizeValid(finalFile.length(), fs.sizeBytes, actualSize)) {
+                Log.w(TAG, "${fs.filename} 合并后大小不符 (got ${finalFile.length()} expected=$actualSize / declared=${fs.sizeBytes})")
+                finalFile.delete()
                 return false
             }
             Log.i(TAG, "${fs.filename} 下载完成 (${finalFile.length()} bytes)")
-            // 注意：下载过程中的字节增量已实时累加进 ticker，此处不再补加，避免进度虚高。
             ticker.maybeTick(force = true) { done, speed, eta ->
                 pushDownloadProgressFromValues(spec.id, ticker.totalBytes, done, speed, eta)
             }
@@ -688,7 +998,7 @@ class ModelManager(private val context: Context) {
     }
 
     /**
-     * 一次段下载：发 Range 请求 → RandomAccessFile seek 到已有偏移 → 写 → 增量更新进度/速度。
+     * 一次段下载：发 Range 请求 → RandomAccessFile seek 到已有偏移 → 写 → 校验完整性。
      */
     private suspend fun downloadChunkOnce(
         url: String,
@@ -699,8 +1009,12 @@ class ModelManager(private val context: Context) {
         chunkDone: AtomicLong
     ) {
         val partFile = chunkFile(dir, fs.filename, chunk.index)
-        val existing = if (partFile.exists()) partFile.length() else 0L
-        if (existing >= chunk.length) return  // 段已经下完
+        var existing = if (partFile.exists()) partFile.length() else 0L
+        if (existing > chunk.length) {
+            partFile.delete()
+            existing = 0L
+        }
+        if (existing == chunk.length) return  // 段已经完整下完
 
         val startByte = chunk.start + existing
         val endByte = chunk.start + chunk.length - 1
@@ -713,10 +1027,8 @@ class ModelManager(private val context: Context) {
 
         val call = client.newCall(reqBuilder.build())
         call.execute().use { resp ->
-            val fullStreamFromZero: Boolean
             when (resp.code) {
                 206 -> {
-                    fullStreamFromZero = false
                     val rangeStart = resp.header("Content-Range")
                         ?.substringAfter("bytes ")
                         ?.substringBefore("-")
@@ -729,7 +1041,6 @@ class ModelManager(private val context: Context) {
                     if (chunk.start != 0L || existing != 0L) {
                         throw RuntimeException("HTTP 200: 服务器不支持 Range（忽略分段/续传请求）")
                     }
-                    fullStreamFromZero = true
                 }
                 else -> throw RuntimeException("HTTP ${resp.code}")
             }
@@ -744,11 +1055,10 @@ class ModelManager(private val context: Context) {
                     val targetChunkLength = chunk.length
                     while (input.read(buf).also { n = it } != -1) {
                         currentCoroutineContext().ensureActive()
-                        val toWrite = if (fullStreamFromZero) {
-                            val remainingInChunk = targetChunkLength - totalReadForChunk
-                            if (remainingInChunk <= 0) break
-                            n.toLong().coerceAtMost(remainingInChunk).toInt()
-                        } else n
+                        // 无论 200 还是 206，都严禁写入超过本段目标长度，防止异常 CDN 污染 .part 文件
+                        val remainingInChunk = targetChunkLength - totalReadForChunk
+                        if (remainingInChunk <= 0) break
+                        val toWrite = n.toLong().coerceAtMost(remainingInChunk).toInt()
 
                         raf.write(buf, 0, toWrite)
                         val delta = toWrite.toLong()
@@ -764,9 +1074,12 @@ class ModelManager(private val context: Context) {
                                 etaSec = eta
                             )
                         }
-                        if (fullStreamFromZero && totalReadForChunk >= targetChunkLength) {
+                        if (totalReadForChunk >= targetChunkLength) {
                             break
                         }
+                    }
+                    if (targetChunkLength > 0 && totalReadForChunk < targetChunkLength) {
+                        throw IOException("分段提前中断: got $totalReadForChunk, want $targetChunkLength")
                     }
                 }
             }
@@ -781,13 +1094,16 @@ class ModelManager(private val context: Context) {
         fs: ModelFileSpec,
         dir: File,
         urls: List<String>,
+        actualSize: Long,
         ticker: DownloadTicker
     ): Boolean {
         val finalFile = File(dir, fs.filename)
+        val expected = actualSize.takeIf { it > 0 } ?: fs.sizeBytes
         var lastErr: Exception? = null
         for (url in urls) {
             try {
                 currentCoroutineContext().ensureActive()
+                ticker.resetForSingleStream(expected)
                 val req = Request.Builder()
                     .url(url)
                     .header("User-Agent", "Mozilla/5.0 BiliTranscript/3")
@@ -799,7 +1115,7 @@ class ModelManager(private val context: Context) {
                     val body = resp.body ?: throw RuntimeException("empty body")
                     val tempFile = File(dir, "${fs.filename}.tmp")
                     if (tempFile.exists()) tempFile.delete()
-                    tempFile.outputStream().use { out ->
+                    BufferedOutputStream(tempFile.outputStream(), 128 * 1024).use { out ->
                         body.byteStream().use { input ->
                             val buf = ByteArray(64 * 1024)
                             var n: Int
@@ -814,9 +1130,9 @@ class ModelManager(private val context: Context) {
                         }
                     }
                     val downloadedSize = tempFile.length()
-                    if (!isSizeAcceptable(downloadedSize, fs.sizeBytes)) {
+                    if (!isDownloadedSizeValid(downloadedSize, fs.sizeBytes, actualSize)) {
                         tempFile.delete()
-                        throw RuntimeException("单流下载大小不符 (got $downloadedSize, expected≈${fs.sizeBytes})")
+                        throw RuntimeException("单流下载大小不符 (got $downloadedSize, expected=$expected)")
                     }
                     if (tempFile.renameTo(finalFile) || (finalFile.delete() && tempFile.renameTo(finalFile))) {
                         Log.i(TAG, "单流下载成功: ${fs.filename}")
@@ -846,6 +1162,8 @@ class ModelManager(private val context: Context) {
         setDownloading(
             specId, true, progress,
             DownloadStats(
+                phase = "下载中",
+                isExtracting = false,
                 bytesPerSec = speedBps,
                 etaSec = etaSec,
                 mirror = mirror,
@@ -867,14 +1185,12 @@ class ModelManager(private val context: Context) {
     )
 
     /**
-     * 发送 Range: bytes=0-0 探测：
-     * 1. 确认镜像可达（跟随 302 验证整条链路），并测量延迟用于排序
+     * 发送 Range: bytes=0-0 探测（使用短超时 probeClient，不可达镜像 6–10s 快速失败）：
+     * 1. 确认镜像可达（跟随 302/308 验证整条链路），并测量延迟用于排序
      * 2. 从 Content-Range / Content-Length 提取文件精准字节数
-     * 3. 返回按延迟升序的**原始镜像 URL** 列表 —— 刻意不使用 302 后的 CDN 直链：
-     *    HF/hf-mirror 的签名直链（X-Amz-Expires=3600）仅 1 小时有效，大文件慢速下载
-     *    中途重试会 403 导致全盘失败；用原始 URL 让每次请求都重新跟随重定向拿新签名。
+     * 3. 返回按延迟升序的**原始镜像 URL** 列表（避免签名直链中途过期 403）
      */
-    private suspend fun probeMirrorsAndResolve(urls: List<String>, fallbackSize: Long): Pair<List<String>, Long> = coroutineScope {
+    private suspend fun probeMirrorsAndResolve(urls: List<String>, fallbackSize: Long): Triple<List<String>, Long, Boolean> = coroutineScope {
         val probes: List<Deferred<MirrorProbe>> = urls.map { url ->
             async(Dispatchers.IO) {
                 val t0 = System.currentTimeMillis()
@@ -884,10 +1200,10 @@ class ModelManager(private val context: Context) {
                 try {
                     val req = Request.Builder()
                         .url(url)
-                        .header("User-Agent", "Mozilla/5.0 BiliTranscript/2")
+                        .header("User-Agent", "Mozilla/5.0 BiliTranscript/3")
                         .header("Range", "bytes=0-0")
                         .build()
-                    client.newCall(req).execute().use { resp ->
+                    probeClient.newCall(req).execute().use { resp ->
                         if (resp.isSuccessful || resp.code == 206) {
                             ok = true
                             latency = System.currentTimeMillis() - t0
@@ -910,12 +1226,11 @@ class ModelManager(private val context: Context) {
         val okProbes = results.filter { it.ok }.sortedBy { it.latencyMs }
         val failedProbes = results.filter { !it.ok }
 
-        // 可用镜像按延迟升序，不可用镜像排在最后兜底；全部使用原始 URL（见上方注释）
         val sortedUrls = (okProbes.map { it.originalUrl } + failedProbes.map { it.originalUrl }).distinct()
         val detectedSize = okProbes.firstOrNull { it.totalSizeBytes > 0 }?.totalSizeBytes ?: fallbackSize
 
         Log.i(TAG, "镜像解析探测完成: 发现 ${okProbes.size}/${results.size} 个可用通道, 精确大小=$detectedSize bytes")
-        Pair(sortedUrls, detectedSize)
+        Triple(sortedUrls, detectedSize, okProbes.isNotEmpty())
     }
 
     // =============================================================================
@@ -959,43 +1274,46 @@ class ModelManager(private val context: Context) {
     }
 
     /**
-     * 把所有 `.part<N>` 顺序合并到 finalFile。段命名约定：basename + .part + 0..N-1。
+     * 把所有 `.part<N>` 顺序合并到 finalFile，严格校验每一段存在且字节数精确匹配。
      */
-    private suspend fun mergeChunks(dir: File, filename: String, expectedChunks: Int) {
+    private suspend fun mergeChunks(dir: File, filename: String, chunks: List<ChunkRange>) {
+        for (chunk in chunks) {
+            val part = chunkFile(dir, filename, chunk.index)
+            if (!part.exists()) {
+                throw IOException("合并失败：缺少分段 ${part.name}")
+            }
+            if (chunk.length > 0 && part.length() != chunk.length) {
+                throw IOException("合并失败：分段 ${part.name} 大小不符 (${part.length()} != ${chunk.length})")
+            }
+        }
         val finalFile = File(dir, filename)
-        if (finalFile.exists()) finalFile.delete()
-        finalFile.outputStream().use { out ->
+        val tempMerged = File(dir, "$filename.merge.tmp")
+        if (tempMerged.exists()) tempMerged.delete()
+        BufferedOutputStream(tempMerged.outputStream(), 256 * 1024).use { out ->
             val buf = ByteArray(256 * 1024)
-            for (i in 0 until expectedChunks) {
-                val part = chunkFile(dir, filename, i)
-                if (!part.exists()) {
-                    Log.w(TAG, "merge: missing chunk $i for $filename")
-                    continue
-                }
+            for (chunk in chunks) {
+                val part = chunkFile(dir, filename, chunk.index)
                 part.inputStream().use { input ->
                     var n: Int
                     while (input.read(buf).also { n = it } != -1) {
+                        currentCoroutineContext().ensureActive()
                         out.write(buf, 0, n)
                     }
                 }
             }
         }
-        for (i in 0 until expectedChunks) {
-            chunkFile(dir, filename, i).delete()
+        if (!(tempMerged.renameTo(finalFile) || (finalFile.delete() && tempMerged.renameTo(finalFile)))) {
+            tempMerged.delete()
+            throw IOException("合并后重命名失败: $filename")
+        }
+        for (chunk in chunks) {
+            chunkFile(dir, filename, chunk.index).delete()
         }
     }
 
     // =============================================================================
     // 私有工具
     // =============================================================================
-
-    /** 宽松大小校验（双向）：过小是残件，过大是写入串扰/全量流误写产生的坏文件。 */
-    private fun isSizeAcceptable(actual: Long, declared: Long): Boolean {
-        if (actual <= 0) return false
-        if (declared <= 0) return true
-        return if (declared < 2_000_000) actual >= declared / 2 && actual <= declared * 2
-        else actual >= declared * 9 / 10 && actual <= declared * 11 / 10
-    }
 
     private fun querySize(uri: Uri): Long = try {
         context.contentResolver.query(uri, null, null, null, null)?.use { c ->
@@ -1005,14 +1323,27 @@ class ModelManager(private val context: Context) {
     } catch (e: Exception) { -1L }
 
     /** 进度更新入口。 */
-    private fun setDownloading(id: String, downloading: Boolean, progress: Float, stats: DownloadStats?) {
+    private fun setDownloading(
+        id: String,
+        downloading: Boolean,
+        progress: Float,
+        stats: DownloadStats?,
+        clearError: Boolean = false
+    ) {
         _statuses.value = _statuses.value.map {
             if (it.spec.id == id) it.copy(
                 installed = if (!downloading) isInstalled(it.spec) else it.installed,
                 downloading = downloading,
                 progress = progress,
-                stats = stats
+                stats = stats,
+                lastError = if (clearError) null else it.lastError
             ) else it
+        }
+    }
+
+    private fun setError(id: String, error: String?) {
+        _statuses.value = _statuses.value.map {
+            if (it.spec.id == id) it.copy(lastError = error) else it
         }
     }
 
@@ -1041,8 +1372,16 @@ class ModelManager(private val context: Context) {
         /** 每段在切到下一镜像前最多重试次数。 */
         private const val MAX_RETRIES_PER_CHUNK = 3
 
+        /** 解压 I/O 缓冲大小（256KB 降低 Android 闪存系统调用开销）。 */
+        private const val EXTRACT_IO_BUFFER_BYTES = 256 * 1024
+
+        /** 预留磁盘安全余量（64MB）。 */
+        private const val DISK_SAFETY_MARGIN_BYTES = 64L * 1024 * 1024
+
         private const val HF_MIRROR = "https://hf-mirror.com/csukuangfj"
         private const val HF_ORIGIN = "https://huggingface.co/csukuangfj"
+        private const val HF_MIRROR_2 = "https://hf-mirror.com/csukuangfj2"
+        private const val HF_ORIGIN_2 = "https://huggingface.co/csukuangfj2"
         private const val GH_ASR_RELEASES = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models"
         private const val GH_PROXY_ASR_RELEASES = "https://gh-proxy.com/$GH_ASR_RELEASES"
 
@@ -1057,6 +1396,49 @@ class ModelManager(private val context: Context) {
         private const val HF_QWEN3 = "$HF_ORIGIN/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/main"
         private const val HFM_QWEN3 = "$HF_MIRROR/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/main"
 
+        private const val HFM_COHERE_2_NANO = "$HF_MIRROR/sherpa-onnx-cohere-transcribe-2.0-nano-int8/resolve/main"
+        private const val HF_COHERE_2_NANO = "$HF_ORIGIN/sherpa-onnx-cohere-transcribe-2.0-nano-int8/resolve/main"
+        private const val HFM_FIRERED_CTC = "$HF_MIRROR_2/sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25/resolve/main"
+        private const val HF_FIRERED_CTC = "$HF_ORIGIN_2/sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25/resolve/main"
+
+        /**
+         * 校验已下载文件字节数：
+         * - 若镜像探测到了精确 [actualSize] (>0)，严格要求字节数完全一致（防止截断的 tar.bz2 蒙混过关）；
+         * - 否则按 [declaredSize] 做宽松双向容差校验（兼容镜像重打包）。
+         */
+        internal fun isDownloadedSizeValid(got: Long, declaredSize: Long, actualSize: Long): Boolean {
+            if (got <= 0) return false
+            if (actualSize > 0) return got == actualSize
+            if (declaredSize <= 0) return true
+            return if (declaredSize < 2_000_000) got in (declaredSize / 2)..(declaredSize * 2)
+            else got >= declaredSize * 9 / 10 && got <= declaredSize * 11 / 10
+        }
+
+        /**
+         * 归档内路径 → 模型目录内相对路径：
+         * 规范化前导 `./` 与 `/`、剥掉单层顶层包名目录（k2-fsa 整包约定）、拒绝 `..` 路径穿越；
+         * `tokenizer/` 开头的子目录路径与平铺文件原样保留；跳过目录项、macOS 元数据（._*）、test_wavs 与隐藏文件。
+         */
+        internal fun archiveEntryRelPath(rawName: String): String? {
+            var name = rawName.replace('\\', '/').trimStart('/')
+            while (name.startsWith("./")) {
+                name = name.removePrefix("./")
+            }
+            if (name.isEmpty() || name.endsWith("/")) return null
+            if (name.split('/').any { it == ".." }) return null
+            val rel = when {
+                !name.contains('/') -> name
+                name.startsWith("tokenizer/") -> name  // 已是目标子目录结构（平铺 zip），原样保留
+                else -> name.substringAfter('/')       // k2-fsa 单层顶层包名目录，剥掉
+            }
+            if (rel.isEmpty() || rel.split('/').any { it == ".." }) return null
+            val firstSeg = rel.substringBefore('/')
+            if (firstSeg == "test_wavs") return null
+            val base = File(rel).name
+            if (base.startsWith("._") || base.startsWith(".")) return null
+            return rel
+        }
+
         val BUNDLED_SENSEVOICE = AsrModelSpec(
             id = "sensevoice",
             name = "SenseVoice（内置保底）",
@@ -1070,20 +1452,47 @@ class ModelManager(private val context: Context) {
             reliabilityNote = "APK 内置，免下载、即装即有"
         )
 
-        /** 旗舰首选：Cohere Transcribe 2.0 Nano (450M int8, 2026-12)，中档体积、开源新 SOTA，支持 Clean 去口水词模式与自动语种。 */
+        /** 旗舰首选：Cohere Transcribe 2.0 Nano (450M int8, 2026-12)，优先免解压直链，不可达时回退 tar.bz2 整包。 */
         val COHERE_2_NANO = AsrModelSpec(
             id = "cohere-transcribe-2-nano",
             name = "Cohere Transcribe 2 Nano（旗舰·推荐）",
             engine = AsrEngine.COHERE,
             bundled = false,
-            approxSizeMb = 492,
+            approxSizeMb = 910,
             description = "2026-12 新一代 450M 端侧 SOTA：14 语种 + 自动语种 + 原生去口水词精简文案。",
             tier = ModelTier.MID,
-            longDescription = "Cohere Labs 2026 年 12 月开源的 450M 端侧旗舰模型（Apache-2.0）：仅 1/4 参数即超越前代 2B 模型，支持中/英/日/韩等 14 国语言与自动语种检测，独家支持 Clean 口语精简模式，非常适合视频文案提取。",
-            downloadReliability = 95,
-            reliabilityNote = "GitHub 国内加速代理 + 官方直链双源互备（整包 492MB，下载后自动解压）",
-            extractTarBz2 = true,
+            longDescription = "Cohere Labs 2026 年 12 月开源的 450M 端侧旗舰模型（Apache-2.0）：仅 1/4 参数即超越前代 2B 模型，支持中/英/日/韩等 14 国语言与自动语种检测，独家支持 Clean 口语精简模式。默认走免解压直链（约 910MB，下完即用）；不可达时自动回退 492MB 压缩包。",
+            downloadReliability = 96,
+            reliabilityNote = "hf-mirror / HF 直链免解压（约 910MB）；不可达时自动回退 gh-proxy 整包（492MB）",
+            extractTarBz2 = false,
+            unpackedSizeBytes = 970_362_880L,
             files = listOf(
+                ModelFileSpec(
+                    "cohere-encoder.int8.onnx",
+                    listOf(
+                        "$HFM_COHERE_2_NANO/cohere-encoder.int8.onnx",
+                        "$HF_COHERE_2_NANO/cohere-encoder.int8.onnx?download=true"
+                    ),
+                    754_558_826L
+                ),
+                ModelFileSpec(
+                    "cohere-decoder.int8.onnx",
+                    listOf(
+                        "$HFM_COHERE_2_NANO/cohere-decoder.int8.onnx",
+                        "$HF_COHERE_2_NANO/cohere-decoder.int8.onnx?download=true"
+                    ),
+                    199_935_724L
+                ),
+                ModelFileSpec(
+                    "tokens.txt",
+                    listOf(
+                        "$HFM_COHERE_2_NANO/tokens.txt",
+                        "$HF_COHERE_2_NANO/tokens.txt?download=true"
+                    ),
+                    207_432L
+                )
+            ),
+            archiveFallbackFiles = listOf(
                 ModelFileSpec(
                     "sherpa-onnx-cohere-transcribe-2.0-nano-int8.tar.bz2",
                     listOf(
@@ -1095,20 +1504,39 @@ class ModelManager(private val context: Context) {
             )
         )
 
-        /** 中档方言强项：FireRedASR2 CTC (int8, 2026-02)，小红书开源工业级中文+20方言+歌声识别。 */
+        /** 中档方言强项：FireRedASR2 CTC (int8, 2026-02)，优先免解压直链，不可达时回退 tar.bz2 整包。 */
         val FIRERED_ASR2_CTC = AsrModelSpec(
             id = "firered-asr2-ctc",
             name = "FireRedASR2 CTC（中文方言·歌声）",
             engine = AsrEngine.FIRERED_CTC,
             bundled = false,
-            approxSizeMb = 496,
+            approxSizeMb = 740,
             description = "小红书开源工业级中文 ASR：普通话 + 20+ 方言口音 + 歌声/BGM 鲁棒，非自回归极快。",
             tier = ModelTier.MID,
-            longDescription = "FireRedASR2 CTC（2026-02 int8），针对普通话、粤语/川渝/吴语/闽南等 20+ 中国方言与中英混说、唱歌片段专项优化；非自回归架构推理极快，非常适合 B 站与短视频嘈杂场景。",
-            downloadReliability = 94,
-            reliabilityNote = "GitHub 国内加速代理 + 官方直链双源互备（整包 496MB，下载后自动解压）",
-            extractTarBz2 = true,
+            longDescription = "FireRedASR2 CTC（2026-02 int8），针对普通话、粤语/川渝/吴语/闽南等 20+ 中国方言与中英混说、唱歌片段专项优化；非自回归架构推理极快。默认走免解压直链（约 740MB，下完即用）；不可达时自动回退 496MB 压缩包。",
+            downloadReliability = 95,
+            reliabilityNote = "hf-mirror / HF 直链免解压（约 740MB）；不可达时自动回退 gh-proxy 整包（496MB）",
+            extractTarBz2 = false,
+            unpackedSizeBytes = 780_000_000L,
             files = listOf(
+                ModelFileSpec(
+                    "model.int8.onnx",
+                    listOf(
+                        "$HFM_FIRERED_CTC/model.int8.onnx",
+                        "$HF_FIRERED_CTC/model.int8.onnx?download=true"
+                    ),
+                    775_861_420L
+                ),
+                ModelFileSpec(
+                    "tokens.txt",
+                    listOf(
+                        "$HFM_FIRERED_CTC/tokens.txt",
+                        "$HF_FIRERED_CTC/tokens.txt?download=true"
+                    ),
+                    79_172L
+                )
+            ),
+            archiveFallbackFiles = listOf(
                 ModelFileSpec(
                     "sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25.tar.bz2",
                     listOf(

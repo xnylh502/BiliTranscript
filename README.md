@@ -1,26 +1,42 @@
 # 文案绫波
 
-> 原名 BiliTranscript。Turn what is **spoken** in a Bilibili video into text — using **on-device AI**, fully offline, nothing sent to the cloud.
+> Formerly BiliTranscript. Turn what is **spoken** in Bilibili / Douyin / Xiaohongshu / Kuaishou videos — or local audio/video files — into text using **on-device AI**, fully offline, nothing sent to the cloud.
 
-Paste a Bilibili link → download the audio → recognize the speech locally → copy / share / export in one tap. Works for Chinese, English, Japanese, Korean and Cantonese, and lets you switch between on-device models such as SenseVoice (fast) and Whisper (accurate).
+Paste a link (or pick a local media file) → fetch official subtitles or decode audio → optional vocal enhancement & VAD segmentation → recognize speech locally → copy / share / export TXT, SRT, or Markdown.
 
-![license](https://img.shields.io/badge/license-MIT-blue) ![platform](https://img.shields.io/badge/platform-Android%207.0%2B-green) ![engine](https://img.shields.io/badge/ASR-sherpa--onnx-orange)
+![license](https://img.shields.io/badge/license-MIT-blue) ![platform](https://img.shields.io/badge/platform-Android%207.0%2B-green) ![engine](https://img.shields.io/badge/ASR-sherpa--onnx%202.0.4-orange) ![version](https://img.shields.io/badge/version-v3.1.0-D97757)
 
-> Note: the app's UI is in Chinese because the target content (Bilibili) is Chinese. This README is in English for international readers.
+> Note: the app UI is in Chinese for Chinese video platforms. This README is in English for international readers.
+
+---
+
+## ✨ What's New in v3.1.0
+
+- **Fixed Cohere Transcribe 2 Nano / tar.bz2 extraction appearing stuck at 99%**
+  - `COHERE_2_NANO` (~910 MB) and `FIRERED_ASR2_CTC` (~740 MB) now download **uncompressed direct files first** (`hf-mirror.com` / `huggingface.co`), skipping multi-minute pure-Java bzip2 decompression and cutting peak disk usage in half.
+  - Fast-fail probing (6–10 s) automatically falls back to `gh-proxy.com` / GitHub `.tar.bz2` bundles when direct mirrors are unreachable.
+  - Archive extraction now reports **real monotonic compressed-byte progress (0%→99%)**, extracted MB, speed, and ETA; supports multi-stream bzip2 (`decompressConcatenated = true`), 256 KB buffered I/O, immediate cancellation, disk-space pre-checks, exact chunk/file size validation, corrupt archive auto-cleanup, Zip Slip hardening, and inline failure reasons.
+  - Upgrades from v3.0.0 with an intact local `.tar.bz2` reuse it with the new live progress bar and clean up stale leftovers automatically.
+- **Overhauled Floating Ball & Overlay Panels**
+  - Unified with the main app's **Light / Dark / OLED** theme palettes and the new native `WaveSparkView` 8-ray logo (zero `WindowManager` IPC during animation).
+  - **Floating ball**: safe-area edge clamping (status bar / cutout / navigation bar), persisted position, idle dimming, rotation handling, and `isRunning` state synced across the drawer, settings, and `+` menu as an ON/OFF toggle.
+  - **Input panel**: active model badge, clipboard supported-link quick-extract banner, paste/clear pills, inline error bar, outside-touch dismissal, and quick buttons to open the main app or close the ball.
+  - **Progress monitor**: live `WaveSparkView`, phase label, elapsed timer, rounded progress bar, and inline **Cancel** button (plus notification actions: expand/view result, cancel, close).
+  - **Result workbench**: video title, platform badge, word count/duration/model/elapsed metadata, **plain text / timeline** toggle, copy feedback, system share, **inline TXT / SRT / MD export bar** (no overlay `PopupMenu` crashes), `autoCopy` support, and programmatically capped `ScrollView` height.
 
 ---
 
 ## ✨ Features
 
-- 🎙️ **On-device speech recognition** — powered by the offline [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) engine. No network, no uploads, privacy-friendly.
-- 🧩 **Model store (models are NOT bundled in the APK)** — models live in phone storage and are auto-detected. You can **download / import a zip / delete / switch** models, keeping the APK small.
-- 🌏 **Multilingual** — Chinese, English, Japanese, Korean, Cantonese; auto-detect or force a language.
-- 🔗 **Flexible link parsing** — BV id / AV id / `b23.tv` short links / raw "share text" are all accepted.
-- 📲 **Share sheet + clipboard** — "Share to" the app directly from Bilibili; on launch it auto-detects a Bilibili link in the clipboard.
-- 🗂️ **History** — every extraction is saved automatically; searchable, favoritable, one-tap reopen, deletable.
-- 🫧 **Floating ball** — run extraction in the background with progress in the notification.
-- 💾 **Export** — copy, share, save as TXT; subtitle-sourced results can export timed SRT.
-- 🎨 **Polished UI** — dark glassmorphism with aurora accents and a three-tab bottom navigation.
+- 🎙️ **Offline ASR (`sherpa-onnx 2.0.4`, ORT 1.32 + ARM KleidiAI)** — selectable CPU / XNNPACK / NNAPI providers with safe fallback to CPU and bundled SenseVoice.
+- 🧩 **In-app Model Store** — models stay outside the APK in private app storage; download (direct-first with mirror failover & resumable `.part` chunks), import `.zip` / `.tar.bz2`, cancel anytime, or delete.
+- 🔗 **Multi-platform & local files** — Bilibili (BV/AV/`b23.tv`), Douyin, Xiaohongshu, Kuaishou, plus local audio/video (`MP3` / `M4A` / `WAV` / `MP4` / `MOV`, etc.).
+- 🪄 **Subtitle-first + GT-CRN enhancement + Silero VAD** — grabs official/AI subtitles first; otherwise runs optional vocal denoising and VAD segmentation to suppress BGM hallucinations and produce sentence timestamps.
+- 🗂️ **History & Search** — Room v2 persistence with timeline segments, favorites, keyword search, and one-tap re-extraction with the current model.
+- 🫧 **Modern Floating Ball** — theme-adaptive background extraction with live cancel, clipboard quick-extract, timeline preview, and TXT/SRT/MD export.
+- 💾 **Exports & Cloud Option** — copy, share, export TXT / SRT / Markdown; optional OpenAI-compatible cloud ASR endpoint.
+- 🔄 **In-app Updates** — silent GitHub Releases check with SHA-256 verification and `FileProvider` install.
+- 🎨 **Agent-style UI** — Light / Dark / OLED themes, full-screen drawer, bottom floating composer, WaveSpark animation.
 
 ## 📸 Screenshots
 
@@ -38,46 +54,27 @@ Paste a Bilibili link → download the audio → recognize the speech locally �
 
 | Component | Purpose |
 |-----------|---------|
-| Kotlin + Jetpack Compose (Material 3) | UI |
-| [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) `1.13.4` | On-device speech recognition (JNI + ONNX Runtime) |
-| SenseVoice / Fun-ASR-Nano / Paraformer / Qwen3-ASR | Switchable recognition models (built-in + light/mid/heavy tiers) |
-| OkHttp + kotlinx.serialization | Bilibili API access & downloads |
-| Apache Commons Compress | tar.bz2 model bundle extraction |
-| MediaCodec | Audio decoding (m4a → 16 kHz PCM) |
-| ViewModel + StateFlow | Unidirectional data flow |
+| Kotlin + Jetpack Compose (Material 3) | Main UI |
+| Native Views + `WaveSparkView` | Theme-adaptive overlay floating ball & panels |
+| [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) `2.0.4-cohere2-static` | Local ASR (ORT 1.32 + ARM KleidiAI) |
+| Room v2 | Persistent history, timelines & logs |
+| OkHttp 4.12 + kotlinx.serialization | Multi-platform API access & parallel Range downloads |
+| Apache Commons Compress 1.27.1 | Streaming `.tar.bz2` extraction (fallback & local import) |
+| Android MediaCodec | Audio decoding (to 16 kHz mono PCM) |
+| ViewModel + StateFlow | Unidirectional state management |
 
-**Architecture:** link parsing → stream download → decode → (optional vocal separation) → recognition, all flowing through a single shared `TranscriptionPipeline`. The main screen and the floating-ball service reuse the same pipeline.
-
-## 📂 Repository Structure
-
-```
-.
-├── android-app/                 # The Android app (main project)
-│   └── app/src/main/java/com/example/bilitranscript/
-│       ├── MainActivity / *Screen.kt     # Compose UI, 3 tabs (Extract / History / Settings)
-│       ├── MainViewModel.kt              # State & actions
-│       ├── TranscriptionPipeline.kt      # Shared extraction pipeline
-│       ├── BiliDownloader.kt             # Bilibili parsing & audio download
-│       ├── SpeechRecognizer.kt           # sherpa-onnx recognition (from assets or phone storage)
-│       ├── ModelManager.kt               # Model store: download / import / delete / detect
-│       └── ...
-├── scripts/setup-models.{ps1,sh}# Fetch the bundled SenseVoice model
-├── docs/python-desktop.md       # The earlier Python/Flask desktop prototype
-└── README.md
-```
+**Architecture:** link/file input → subtitle-first check (Bilibili) → audio download/decode → optional GT-CRN vocal enhancement → Silero VAD segmentation → local/cloud ASR, all shared through `TranscriptionPipeline` by both the main screen and `FloatingBallService`.
 
 ---
 
 ## 🚀 Quick Start (Android)
 
 ### Prerequisites
-- Android Studio (with the Android SDK, `compileSdk 36`)
+- Android Studio (with Android SDK `compileSdk 36`)
 - JDK 21
-- An Android 7.0+ device with USB debugging enabled
+- Android 7.0+ (`minSdk 24`) device
 
-### 1. Fetch the bundled model (required)
-The bundled SenseVoice model is ~239 MB, which exceeds GitHub's per-file limit, so it is **not committed**. After cloning, run once:
-
+### 1. Fetch bundled models (required)
 ```powershell
 # Windows
 powershell -ExecutionPolicy Bypass -File scripts\setup-models.ps1
@@ -86,45 +83,35 @@ powershell -ExecutionPolicy Bypass -File scripts\setup-models.ps1
 # macOS / Linux
 bash scripts/setup-models.sh
 ```
-> This places the model into `android-app/app/src/main/assets/models/`. The sherpa-onnx AAR is already included in the repo, so no extra download is needed for it.
+This downloads SenseVoice Small, Silero VAD, and GT-CRN into `android-app/app/src/main/assets/models/`. The `sherpa-onnx-2.0.4-cohere2-static.aar` is already committed under `android-app/app/libs/`.
 
-### 2. Build & install
+### 2. Test & build
 ```bash
 cd android-app
-./gradlew assembleDebug
+./gradlew testDebugUnitTest assembleDebug
 # install onto a connected device
 ./gradlew installDebug
 ```
-The APK is produced at `android-app/app/build/outputs/apk/debug/app-debug.apk`.
+The debug APK is written to `android-app/app/build/outputs/apk/debug/app-debug.apk`.
 
 ---
 
-## 🧩 Model Management (the core idea)
+## 🧩 Available Models
 
-Only the lightweight **SenseVoice** is packed into the APK (as a no-crash fallback). All other models are managed in-app under **Settings → Model Store** (a liquid-glass dropdown, grouped by light / mid / heavy tiers; **long-press any model** for its ~50-char intro, size, and **install success rate** — an estimate of how easily the model can be pulled from its mirrors, unrelated to recognition accuracy). Three ways to get a model:
-
-| Method | Notes |
-|--------|-------|
-| **Download** (recommended) | All models are served from **ModelScope** mirrors (fast in mainland China), with 4-way parallel range chunks, per-chunk retry, mirror failover and resumable `.part` files. |
-| **Import an archive** | Download the model `.zip` / `.tar.bz2` on a PC/browser → transfer to the phone → long-press the model → **"Import archive"**; the app extracts and installs it automatically (k2-fsa official `tar.bz2` bundles are extracted and stripped of redundant fp32 weights). |
-| **adb push** (developers) | See the command below; pushes into the app's private directory. |
-
-Available models (sherpa-onnx format, mirrors verified reachable from mainland China):
-
-| Tier | Model | Size | Notes |
-|------|-------|------|-------|
-| bundled | SenseVoice-Small | ~230 MB | Fast; zh/en/ja/ko/yue; great on clean speech; built-in fallback |
-| light | Fun-ASR-Nano (2025-12) | ~252 MB | New-gen SenseVoice-arch: far-field / noisy / accent-robust; still very fast |
-| mid | Paraformer trilingual (zh/en/yue) | ~1 GB bundle (≈245 MB installed) | Industrial-grade zh accuracy with punctuation; auto-extracted after download |
-| heavy | Qwen3-ASR 0.6B (2026-03) | ~941 MB | LLM-based transcription; 52 languages + 22 Chinese dialects; most accurate, slowest |
-
-> The former Whisper medium / large-v3 entries were removed: hf-mirror's LFS is broken server-side (302 → cas-bridge 404) and huggingface.co is unreachable from mainland China. The new tiers beat them on both accuracy and availability.
+| Tier | Model | Download Size | Notes |
+|------|-------|---------------|-------|
+| bundled | **SenseVoice-Small** | ~230 MB (in APK) | Very fast; zh/en/ja/ko/yue; built-in fallback |
+| mid (recommended) | **Cohere Transcribe 2 Nano** (450M int8) | ~910 MB direct / 492 MB `.tar.bz2` fallback | 14 languages + `auto` + native Clean / Verbatim mode |
+| light | **Fun-ASR-Nano** (2025-12) | ~252 MB | Dual ModelScope mirrors; strong on far-field/noise/accents |
+| mid | **FireRedASR2 CTC** (2026-02 int8) | ~740 MB direct / 496 MB `.tar.bz2` fallback | Mandarin + 20+ dialects + singing/BGM robustness |
+| mid | **Paraformer trilingual** (zh/en/yue) | ~1 GB `.tar.bz2` (~245 MB installed) | Industrial zh accuracy with punctuation; live extraction progress |
+| heavy | **Qwen3-ASR 0.6B** (2026-03 int8) | ~941 MB | LLM-based ASR; 52 languages + 22 dialects |
 
 <details>
 <summary>Developers: push a model to the device via adb</summary>
 
 ```bash
-# Example: funasr-nano — push the two files into the app's private dir (run-as works for debug builds)
+# Example: funasr-nano (run-as works for debug builds)
 adb push model.int8.onnx /data/local/tmp/
 adb push tokens.txt      /data/local/tmp/
 adb shell run-as com.example.bilitranscript mkdir -p files/models/funasr-nano
@@ -137,18 +124,21 @@ adb shell run-as com.example.bilitranscript cp /data/local/tmp/tokens.txt      f
 
 ## 🖥️ Python Desktop Prototype
 
-The repo root also keeps an earlier Flask web version (`app.py` / `audio_extractor.py`): paste a link in the browser and recognize via local Whisper or the Baidu cloud ASR API. See [docs/python-desktop.md](docs/python-desktop.md). It is an early prototype only; development has moved to the Android app.
+The repo root retains an earlier Flask web prototype (`app.py` / `audio_extractor.py`). See [docs/python-desktop.md](docs/python-desktop.md). Active development lives in `android-app/`.
 
 ## 🗺️ Roadmap
 
-- [ ] Vocal separation (remove background music) wired to a real inference backend
-- [ ] VAD segmentation: skip music-only stretches and produce timestamps for every engine → enable SRT export
-- [ ] LLM post-processing (punctuation / paragraphing / summary / translation)
-- [ ] More platforms (Douyin / Kuaishou / YouTube / Xiaohongshu)
+- [x] GT-CRN vocal enhancement integrated on-device
+- [x] Silero VAD segmentation with sentence timestamps & SRT/MD export across all engines
+- [x] Multi-platform support (Bilibili / Douyin / Xiaohongshu / Kuaishou / local media)
+- [x] Direct-first model downloads with resumable Range chunks & real extraction progress
+- [x] Theme-adaptive floating ball with inline cancel, timeline view & multi-format export
+- [ ] Optional on-device / API LLM post-processing (summary / translation / polishing)
+- [ ] Speaker diarization
 
 ## ⚠️ Disclaimer
 
-For personal study and research only. Please respect Bilibili's Terms of Service and applicable laws; do not use it for copyright infringement or commercial purposes. Recognition results are AI-generated and may contain errors.
+For personal study and research only. Respect platform Terms of Service and applicable laws. Recognition results are AI-generated and may contain errors.
 
 ## 📄 License
 

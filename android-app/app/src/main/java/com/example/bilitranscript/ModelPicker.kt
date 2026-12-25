@@ -279,17 +279,19 @@ private fun ModelStoreCard(
             modifier = Modifier.padding(top = 8.dp)
         )
 
-        // 下载进度条（实时速度 / 剩余时间 / 镜像源 + 取消按钮）
+        // 下载/解压进度条（实时速度 / 剩余时间 / 镜像源或已解出大小 + 取消按钮）
         AnimatedVisibility(
             visible = status.downloading,
             enter = expandVertically() + fadeIn(),
             exit = shrinkVertically() + fadeOut()
         ) {
+            val stats = status.stats
+            val isExtracting = stats?.isExtracting == true
             Column(Modifier.padding(top = 12.dp)) {
                 ProgressLine(
                     progress = status.progress,
-                    color = P.accent,
-                    indeterminate = status.progress < 0.02f || status.progress >= 0.99f,
+                    color = if (isExtracting) P.brand else P.accent,
+                    indeterminate = status.progress < 0.01f,
                     height = 6.dp
                 )
                 Row(
@@ -298,11 +300,16 @@ private fun ModelStoreCard(
                         .padding(top = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    val stats = status.stats
                     val infoText = if (stats != null) {
-                        val spd = if (stats.bytesPerSec > 0) humanSpeed(stats.bytesPerSec) else "连接中…"
+                        val phasePrefix = stats.phase.ifBlank { if (isExtracting) "解压中" else "下载中" }
+                        val pct = "${(status.progress * 100).toInt()}%"
+                        val spd = when {
+                            stats.bytesPerSec > 0 -> humanSpeed(stats.bytesPerSec)
+                            isExtracting -> "准备解压…"
+                            else -> "连接中…"
+                        }
                         val eta = if (stats.etaSec > 0) "剩 ${humanDuration(stats.etaSec)}" else ""
-                        listOf("${(status.progress * 100).toInt()}%", spd, eta, stats.mirror)
+                        listOf("$phasePrefix $pct", spd, eta, stats.mirror)
                             .filter { it.isNotBlank() }
                             .joinToString(" · ")
                     } else {
@@ -311,7 +318,7 @@ private fun ModelStoreCard(
                     Text(
                         text = infoText,
                         fontSize = 11.sp,
-                        color = P.text3,
+                        color = if (isExtracting) P.accent else P.text3,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
@@ -326,6 +333,26 @@ private fun ModelStoreCard(
                     )
                 }
             }
+        }
+
+        // 上次失败原因提示（方便用户定位空间不足 / 网络 / 压缩包损坏）
+        AnimatedVisibility(
+            visible = !status.downloading && !status.installed && !status.lastError.isNullOrBlank(),
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut()
+        ) {
+            Text(
+                text = "上次失败：${status.lastError.orEmpty()}",
+                fontSize = 11.sp,
+                color = P.err,
+                lineHeight = 16.sp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(P.tintErr)
+                    .padding(horizontal = 10.dp, vertical = 7.dp)
+            )
         }
 
         // 展开详情：详细介绍 + 镜像可靠性 + 操作区
