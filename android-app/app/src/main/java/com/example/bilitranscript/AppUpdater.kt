@@ -18,7 +18,7 @@ import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 /**
- * 轻量级应用内更新检测器（参考 link-downloader 的非打扰更新体验）：
+ * 轻量级应用内更新检测器（非打扰更新体验）：
  *  - 静默请求 GitHub Releases latest 接口，不弹窗打断
  *  - 存在更高语义化版本时，在首页顶栏下方展示一条柔和提示条
  *  - 点击后查看更新日志，支持一键走国内镜像/GitHub 直链下载 APK、核对 SHA-256 并调起系统安装器

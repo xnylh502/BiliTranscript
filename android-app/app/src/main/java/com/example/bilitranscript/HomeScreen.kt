@@ -108,7 +108,7 @@ import com.example.bilitranscript.theme.P
 import kotlinx.coroutines.delay
 
 /**
- * Agent 风格首页（参考 Codex / Antigravity / link-downloader）：
+ * Agent 风格首页：
  *  - 极简顶栏：抽屉菜单 + 实时引擎状态胶囊（点击快切模型/选项）+ 新建/历史入口
  *  - 静默更新提示条（有新 Release 时出现，不弹窗打扰）
  *  - 主画布平滑切换：温暖问候欢迎态 ↔ Agent 分步执行时间线 ↔ 纯文本/时间轴双视图工作台
@@ -500,7 +500,7 @@ private fun WelcomeCanvas(
     }
 }
 
-/** Codex / Antigravity 风格的分步执行进度卡片（含实时耗时计时器与即时取消）。 */
+/** 分步执行进度卡片（含实时耗时计时器与即时取消）。 */
 @Composable
 private fun AgentExecutionPane(
     progress: ProgressUi,
@@ -836,7 +836,7 @@ private fun highlightText(
     }
 }
 
-/** 底部悬浮 Agent Composer（参考 link-downloader / Codex / Claude 手机端输入胶囊）。 */
+/** 底部悬浮 Agent Composer（移动端圆角输入胶囊）。 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AgentComposer(

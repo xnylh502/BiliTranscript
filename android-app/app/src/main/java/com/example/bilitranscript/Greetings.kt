@@ -4,7 +4,7 @@ import java.time.LocalDate
 import java.time.LocalDateTime
 
 /**
- * 首页动态问候语（参考 Codex / Claude / link-downloader 风格的温暖细节）：
+ * 首页动态问候语：
  * 根据系统时段、星期与节假日挑出自然简洁的一句问候。
  */
 object Greetings {

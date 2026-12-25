@@ -92,7 +92,7 @@ import com.example.bilitranscript.theme.isDarkThemeActive
 import kotlinx.coroutines.launch
 
 /**
- * 单 Activity + Agent 全屏侧边抽屉导航（参考 Codex / Antigravity / link-downloader）：
+ * 单 Activity + Agent 全屏侧边抽屉导航：
  *  - 支持从 B站 / 抖音 / 小红书 / 快手分享链接直达提取
  *  - 支持从系统分享本地音频/视频文件离线转文字
  *  - 动态跟随浅色 / 深色 / OLED 纯黑状态栏与导航栏配色
@@ -373,7 +373,7 @@ private fun AppRoot(
     }
 }
 
-/** 全屏 Agent 侧边抽屉（类似 Codex / Claude / link-downloader 侧边栏）。 */
+/** 全屏 Agent 侧边抽屉。 */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun AgentDrawer(

@@ -69,7 +69,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /**
- * 设置页（v3：参考 Codex / Antigravity / link-downloader 分组卡片布局）。
+ * 设置页（v3：分组卡片布局）。
  * 支持三态外观切换（浅色/深色/OLED）、推理引擎后端、Cohere Clean 口语精简、云端 API 与应用内更新检查。
  */
 @Composable

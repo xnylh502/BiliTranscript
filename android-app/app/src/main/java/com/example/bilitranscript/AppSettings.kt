@@ -37,7 +37,7 @@ enum class InferenceProvider(val code: String, val label: String, val hint: Stri
     }
 }
 
-/** 应用外观主题模式（参考 Codex / Antigravity / link-downloader 三态设计）。 */
+/** 应用外观主题模式（浅色 / 深色 / 纯黑 OLED / 跟随系统）。 */
 enum class ThemeMode(val code: String, val label: String) {
     SYSTEM("system", "跟随系统"),
     LIGHT("light", "浅色"),

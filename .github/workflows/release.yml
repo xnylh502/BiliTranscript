@@ -32,6 +32,11 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Download bundled ONNX models
+        run: bash scripts/setup-models.sh
 
       - name: Ensure gradlew is executable
         run: chmod +x android-app/gradlew

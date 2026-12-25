@@ -7,11 +7,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
 /**
- * Claude-inspired typography scale.
+ * Clean sans-serif typography scale.
  *
- * Claude mobile uses a clean sans-serif system font stack (SF Pro on iOS,
- * Roboto on Android). We keep FontFamily.Default which maps to Roboto on
- * Android — the closest match to Claude's clean, modern feel.
+ * Uses the system sans-serif font stack (FontFamily.Default, mapping to Roboto
+ * on Android) for a clean, modern reading experience.
  *
  * Key characteristics:
  * - Tighter letter-spacing than Material defaults for a refined feel

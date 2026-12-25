@@ -84,7 +84,7 @@ private val SPARK_RAYS = floatArrayOf(0.32f, 0.22f, 0.29f, 0.21f, 0.30f, 0.23f, 
 /**
  * 「文案绫波」动态星芒声波标志：
  *  - 静态态：精致 8 芒星芒 + 中心内核
- *  - 思考/识别态（busy = true）：各光芒随相位依次舒展脉动并微微缓转，类似 Codex / Claude / link-downloader 的思考动效
+ *  - 思考/识别态（busy = true）：各光芒随相位依次舒展脉动并微微缓转
  */
 @Composable
 fun WaveSpark(
@@ -195,7 +195,7 @@ fun CardBox(
     }
 }
 
-/** 主按钮：深墨底白字胶囊（深色模式反色），类似 Codex / Claude 主操作。 */
+/** 主按钮：深墨底白字胶囊（深色模式反色）。 */
 @Composable
 fun PrimaryButton(
     text: String,
@@ -431,7 +431,7 @@ fun TopBar(
     }
 }
 
-/** 设置分组容器（参考 link-downloader / Claude 设置页分组卡片）。 */
+/** 设置分组容器（分组卡片）。 */
 @Composable
 fun SettingsGroup(
     title: String? = null,

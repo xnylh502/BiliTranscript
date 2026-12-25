@@ -4,7 +4,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
 
 /**
- * 面向 Codex / Antigravity / link-downloader 风格的现代 Agent 设计色板。
+ * 现代 Agent 设计色板。
  * 支持浅色（暖白宣纸）、深色（沉稳炭灰）、纯黑 OLED（防晕光低饱和）三套主题。
  */
 @Immutable
