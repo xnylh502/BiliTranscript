@@ -26,7 +26,8 @@ data class HistoryRecordEntity(
     @ColumnInfo(name = "duration_sec") val durationSec: Int,
     @ColumnInfo(name = "source") val source: String,
     @ColumnInfo(name = "created_at") val createdAt: Long,
-    @ColumnInfo(name = "favorite") val favorite: Boolean = false
+    @ColumnInfo(name = "favorite") val favorite: Boolean = false,
+    @ColumnInfo(name = "segments_json", defaultValue = "") val segmentsJson: String = ""
 )
 
 /**

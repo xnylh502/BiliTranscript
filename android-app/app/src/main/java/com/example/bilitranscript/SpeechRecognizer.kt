@@ -7,23 +7,33 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.MultipartBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import okhttp3.MediaType.Companion.toMediaTypeOrNull
-import okhttp3.RequestBody.Companion.toRequestBody
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.coroutineContext
 
 /**
- * 语音识别引擎 - sherpa-onnx 离线识别 与 云端 API ASR。
+ * 语音识别引擎 - sherpa-onnx 2.0.4+ (ONNX Runtime 1.32 + ARM KleidiAI) 离线识别与云端 API ASR。
  *
- * 模型来源两种，由 [ModelManager] 解析当前选中的模型决定：
- *  - 内置（bundled）：SenseVoice，从 APK assets 加载（OfflineRecognizer(assets, ...)）
- *  - 下载（downloaded）：Whisper 等，从手机存储文件路径加载（OfflineRecognizer(config=...)，AssetManager 为 null）
+ * 支持模型：
+ *  - 内置（bundled）：SenseVoice Small，从 APK assets 加载
+ *  - 旗舰推荐：Cohere Transcribe 2.0 Nano (450M int8)，原生支持 Clean（去口水词）/ Verbatim 模式与自动语种
+ *  - 中文方言强项：FireRedASR2 CTC (int8)，普通话 + 20+ 方言/口音 + 歌声识别
+ *  - 轻/中/重档：Fun-ASR-Nano / Paraformer 三语 / Qwen3-ASR 0.6B / Whisper（兼容老用户）
  *
- * 选中的模型若未安装，自动回落到内置 SenseVoice，绝不崩。
- * 通过 [ensureReady] 按「模型id/语言/线程/provider/云端设置」签名惰性重建，避免每次提取都重载。
+ * 选中的模型若未安装，自动回落到内置 SenseVoice，绝不崩溃。
+ * 硬件推理后端（XNNPACK / NNAPI）在当前设备不兼容时自动降级到 CPU (ARM KleidiAI)，保障成功率。
  */
 class SpeechRecognizer(
     private val context: Context,
@@ -34,19 +44,40 @@ class SpeechRecognizer(
         private const val TAG = "SpeechRecognizer"
         private const val SAMPLE_RATE = 16000
 
-        /** Qwen3-ASR 分段窗口（采样点数）：30 秒。见 [recognizePcm] 中关于 KV cache OOM 的说明。 */
-        private const val QWEN3_WINDOW_SAMPLES = 30 * SAMPLE_RATE
+        /** 自回归大模型（Qwen3 / Cohere 2 Nano）单次最大窗口：30 秒（Cohere 官方上限约 35 秒）。 */
+        private const val AUTOREGRESSIVE_WINDOW_SAMPLES = 30 * SAMPLE_RATE
 
-        /** VAD 分段识别的并行路数（非 QWEN3 引擎）。onnxruntime session 可并发 Run；2 路防内存翻倍。 */
+        /** VAD 分段识别的并行路数（轻量非自回归引擎）。 */
         private const val VAD_PARALLEL_WORKERS = 2
 
-        /** 高内存设备上 QWEN3 的 VAD 并行路数（每路一份 KV cache workspace，需 RAM 兜底）。 */
-        private const val QWEN3_PARALLEL_WORKERS_HIGH_RAM = 2
+        /** 高内存设备（≥8GB）上自回归引擎的 VAD 并行路数。 */
+        private const val HEAVY_PARALLEL_WORKERS_HIGH_RAM = 2
+
+        /** Cohere Transcribe 2.0 Nano 原生支持的语言代码集合。 */
+        private val COHERE_SUPPORTED_LANGS = setOf(
+            "auto", "ar", "de", "el", "en", "es", "fr", "it",
+            "ja", "ko", "nl", "pl", "pt", "vi", "zh"
+        )
+    }
+
+    @Serializable
+    private data class CloudAsrResponse(
+        val text: String = ""
+    )
+
+    private val cloudJson = Json { ignoreUnknownKeys = true; isLenient = true }
+    private val cloudClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(45, TimeUnit.SECONDS)
+            .readTimeout(120, TimeUnit.SECONDS)
+            .writeTimeout(120, TimeUnit.SECONDS)
+            .build()
     }
 
     private var recognizer: OfflineRecognizer? = null
     private var activeSource: TranscriptSource = TranscriptSource.SENSEVOICE
     private var activeName: String = "SenseVoice"
+    private var activeProviderLabel: String = InferenceProvider.CPU.label
     private var configSignature: String? = null
     private var lastSettings: AppSettings? = null
 
@@ -54,8 +85,8 @@ class SpeechRecognizer(
     private val vadSegmenter = VadSegmenter(context)
 
     /**
-     * 总 RAM ≥ 8GB 视为高内存设备（如 REDMI Turbo 5 Max 12/16GB 机型）：
-     * 允许 Qwen3-ASR 双路并行分段识别（每路数百 MB KV cache workspace 有 RAM 兜底）。
+     * 总 RAM ≥ 8GB 视为高内存设备：
+     * 允许 Qwen3-ASR / Cohere 2 Nano 双路并行分段识别。
      */
     private val highRamDevice: Boolean by lazy(LazyThreadSafetyMode.NONE) {
         try {
@@ -63,7 +94,7 @@ class SpeechRecognizer(
             val info = android.app.ActivityManager.MemoryInfo()
             am.getMemoryInfo(info)
             info.totalMem >= 8L * 1024 * 1024 * 1024
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             false
         }
     }
@@ -71,6 +102,7 @@ class SpeechRecognizer(
     private fun isHighRamDevice(): Boolean = highRamDevice
 
     fun getEngineName(): String = activeName
+    fun getProviderLabel(): String = activeProviderLabel
     fun currentSource(): TranscriptSource = activeSource
     fun isReady(): Boolean = recognizer != null || lastSettings?.useCloudModel == true
 
@@ -83,8 +115,9 @@ class SpeechRecognizer(
             val signature = "cloud|${settings.cloudApiUrl}|${settings.cloudModelName}"
             if (signature == configSignature) return true
             release()
-            activeSource = TranscriptSource.WHISPER // 云端 API 默认为高精 ASR
+            activeSource = TranscriptSource.CLOUD
             activeName = "云端 API (${settings.cloudModelName})"
+            activeProviderLabel = "Cloud"
             configSignature = signature
             Log.i(TAG, "云端 ASR 引擎就绪: $signature")
             return true
@@ -93,45 +126,43 @@ class SpeechRecognizer(
         val spec = modelManager.resolveUsable(settings.selectedModelId)
         val baseThreads = when (spec.engine) {
             AsrEngine.WHISPER -> settings.numThreads.coerceIn(1, 2)
-            AsrEngine.QWEN3 -> settings.numThreads.coerceIn(1, 4)   // LLM 解码串行为主，多线程收益有限
+            AsrEngine.QWEN3 -> settings.numThreads.coerceIn(1, 4)
+            AsrEngine.COHERE -> settings.numThreads.coerceIn(2, 6)
             else -> settings.numThreads.coerceIn(1, 8)
         }
-        // 线程预算协调：VAD 分段并行识别时，总并发 = 并行路数 × 引擎线程。
-        // 引擎线程按路数降配，使「路数 × 线程 ≈ 预算」，避免 oversubscription（争核反而更慢）。
-        // 例：8 核全大核（天玑 9500s）预算 7 → 每路 ceil(7/2)=4 × 2 路 = 8，刚好打满。
+        val isHeavy = spec.engine == AsrEngine.QWEN3 || spec.engine == AsrEngine.COHERE
         val threads = when {
             !settings.vadSegment -> baseThreads
-            spec.engine == AsrEngine.QWEN3 ->
-                if (isHighRamDevice()) (baseThreads + QWEN3_PARALLEL_WORKERS_HIGH_RAM - 1) / QWEN3_PARALLEL_WORKERS_HIGH_RAM
+            isHeavy ->
+                if (isHighRamDevice()) ((baseThreads + HEAVY_PARALLEL_WORKERS_HIGH_RAM - 1) / HEAVY_PARALLEL_WORKERS_HIGH_RAM).coerceAtLeast(2)
                 else baseThreads
             else -> ((baseThreads + VAD_PARALLEL_WORKERS - 1) / VAD_PARALLEL_WORKERS).coerceAtLeast(2)
         }
-        val provider = if (settings.useNnapi) "nnapi" else "cpu"
-        val signature = "${spec.id}|${settings.language}|$threads|$provider"
+
+        val requestedProvider = settings.resolvedProvider
+        val signature = "${spec.id}|${settings.language}|$threads|${requestedProvider.code}|${settings.vadSegment}"
 
         if (recognizer != null && signature == configSignature) return true
 
         return try {
             release()
-            recognizer = build(spec, settings.language, threads, provider)
-            activeSource = when (spec.engine) {
-                AsrEngine.WHISPER -> TranscriptSource.WHISPER
-                AsrEngine.QWEN3 -> TranscriptSource.QWEN3
-                AsrEngine.PARAFORMER -> TranscriptSource.PARAFORMER
-                else -> TranscriptSource.SENSEVOICE
-            }
+            val (built, actualProvider) = buildWithProviderFallback(spec, settings.language, threads, requestedProvider)
+            recognizer = built
+            activeSource = sourceOf(spec.engine)
             activeName = spec.name
+            activeProviderLabel = actualProvider.label
             configSignature = signature
-            Log.i(TAG, "引擎就绪: $signature")
+            Log.i(TAG, "引擎就绪: $signature (实际后端=${actualProvider.code})")
             true
         } catch (t: Throwable) {
             Log.e(TAG, "模型 ${spec.id} 初始化失败（内存不足或文件异常）: ${t.message}，自动回落到内置 SenseVoice", t)
             release()
             try {
                 val fallbackSpec = ModelManager.BUNDLED_SENSEVOICE
-                recognizer = build(fallbackSpec, settings.language, 2, provider)
+                recognizer = build(fallbackSpec, settings.language, 2, InferenceProvider.CPU.code)
                 activeSource = TranscriptSource.SENSEVOICE
                 activeName = "${fallbackSpec.name} (已安全降级)"
+                activeProviderLabel = InferenceProvider.CPU.label
                 configSignature = "fallback|${fallbackSpec.id}"
                 Log.i(TAG, "已安全降级到内置 SenseVoice 引擎")
                 true
@@ -144,75 +175,126 @@ class SpeechRecognizer(
         }
     }
 
-    /** 识别一段已解码的 16kHz 单声道 PCM。 */
-    suspend fun recognizePcm(samples: FloatArray, onProgress: ((Float) -> Unit)? = null): SpeechRecognition {
+    /** 优先使用所选后端；若 XNNPACK / NNAPI 在当前设备初始化抛错，自动回落 CPU (ARM KleidiAI) 重试。 */
+    private fun buildWithProviderFallback(
+        spec: AsrModelSpec,
+        language: String,
+        threads: Int,
+        requested: InferenceProvider
+    ): Pair<OfflineRecognizer, InferenceProvider> {
+        if (requested == InferenceProvider.CPU) {
+            return build(spec, language, threads, InferenceProvider.CPU.code) to InferenceProvider.CPU
+        }
+        return try {
+            build(spec, language, threads, requested.code) to requested
+        } catch (t: Throwable) {
+            Log.w(TAG, "后端 ${requested.code} 初始化失败(${t.message})，自动降级至 CPU · KleidiAI")
+            build(spec, language, threads, InferenceProvider.CPU.code) to InferenceProvider.CPU
+        }
+    }
+
+    private fun sourceOf(engine: AsrEngine): TranscriptSource = when (engine) {
+        AsrEngine.COHERE -> TranscriptSource.COHERE
+        AsrEngine.FIRERED_CTC, AsrEngine.FIRERED_AED -> TranscriptSource.FIRERED
+        AsrEngine.WHISPER -> TranscriptSource.WHISPER
+        AsrEngine.QWEN3 -> TranscriptSource.QWEN3
+        AsrEngine.PARAFORMER -> TranscriptSource.PARAFORMER
+        AsrEngine.SENSEVOICE -> TranscriptSource.SENSEVOICE
+    }
+
+    /** 识别一段已解码的 16kHz 单声道 PCM。支持协程取消与实时进度回调。 */
+    suspend fun recognizePcm(
+        samples: FloatArray,
+        onProgress: ((Float) -> Unit)? = null,
+        onDetail: ((String) -> Unit)? = null
+    ): SpeechRecognition {
         val settings = lastSettings ?: AppSettings()
         if (samples.isEmpty()) return SpeechRecognition("（未能识别到语音内容）")
+        coroutineContext.ensureActive()
 
         if (settings.useCloudModel) {
+            onDetail?.invoke("上传音频至云端 API…")
             return SpeechRecognition(recognizePcmCloud(samples, settings, onProgress))
         }
 
         val rec = recognizer ?: throw IllegalStateException("语音识别引擎未初始化")
 
         // ---- VAD 智能切句（默认开）：跳过纯音乐/静音段，按语义段识别并产出时间轴 ----
-        // 纯 BGM 段会让大模型产生幻觉文本（编歌词），切掉是「有音乐的人声文案」最大的准确度来源。
         if (settings.vadSegment && vadSegmenter.isAvailable()) {
+            onDetail?.invoke("VAD 智能切分语音段…")
             val chunks = vadSegmenter.segment(samples)
             if (!chunks.isNullOrEmpty()) {
-                return recognizeVadChunks(rec, samples, chunks, onProgress)
+                return recognizeVadChunks(rec, samples, chunks, settings, onProgress, onDetail)
             }
             Log.i(TAG, "VAD 未切出语音段（或失败），回落整段识别")
         }
 
-        // Qwen3-ASR（LLM 自回归解码）：长音频必须分段。
-        // 整段喂入时 decoder 的 KV cache 随生成文本无限增长，识别末尾内存峰值触发 OOM，
-        // 在内存有限的设备（如模拟器）上直接 native 闪退。30s 硬窗逐段识别、文本拼接，
-        // 把内存峰值固定在单窗口水平。
-        if (activeSource == TranscriptSource.QWEN3 && samples.size > QWEN3_WINDOW_SAMPLES) {
-            return SpeechRecognition(recognizePcmChunked(rec, samples, onProgress))
+        // Qwen3-ASR & Cohere Transcribe 2 Nano：超过 30 秒必须分段（Cohere 上限 ~35s，Qwen3 防 KV cache OOM）
+        val needsWindowChunking = activeSource == TranscriptSource.QWEN3 || activeSource == TranscriptSource.COHERE
+        if (needsWindowChunking && samples.size > AUTOREGRESSIVE_WINDOW_SAMPLES) {
+            return recognizePcmChunked(rec, samples, settings, onProgress, onDetail)
         }
 
-        onProgress?.invoke(0.2f)
+        onProgress?.invoke(0.15f)
+        onDetail?.invoke("AI 离线听写中…")
         val stream = rec.createStream()
-        stream.acceptWaveform(samples, SAMPLE_RATE)
-        onProgress?.invoke(0.4f)
-        rec.decode(stream)
-        onProgress?.invoke(0.9f)
-        val text = rec.getResult(stream).text
-        stream.release()
+        val text = try {
+            applyStreamOptions(stream, settings)
+            stream.acceptWaveform(samples, SAMPLE_RATE)
+            onProgress?.invoke(0.35f)
+            coroutineContext.ensureActive()
+            rec.decode(stream)
+            onProgress?.invoke(0.92f)
+            rec.getResult(stream).text
+        } finally {
+            stream.release()
+        }
         onProgress?.invoke(1f)
         return SpeechRecognition(text.ifBlank { "（未能识别到语音内容）" })
     }
 
+    /** 按引擎为单个 stream 注入动态选项（如 Cohere Transcribe 2.0 Nano 的 clean/verbatim 模式）。 */
+    private fun applyStreamOptions(stream: OfflineStream, settings: AppSettings) {
+        if (activeSource == TranscriptSource.COHERE) {
+            val mode = if (settings.cohereCleanMode) "clean" else "verbatim"
+            try {
+                stream.setOption("transcript_mode", mode)
+            } catch (e: Throwable) {
+                Log.w(TAG, "设置 Cohere transcript_mode=$mode 失败，使用默认: ${e.message}")
+            }
+        }
+    }
+
     /**
      * VAD 分段识别：逐段 decode、段间换行拼接、产出逐句时间轴。
-     * - 非 QWEN3 引擎：最多 [VAD_PARALLEL_WORKERS] 路并行（onnxruntime session 可并发 Run），提速 ~2x；
-     * - QWEN3（LLM 解码内存高）：单路顺序执行，段长已被 VAD 限制在 30s 内（等价于分段防 OOM）。
      */
     private suspend fun recognizeVadChunks(
         rec: OfflineRecognizer,
         samples: FloatArray,
         chunks: List<VadSegmenter.VadChunk>,
-        onProgress: ((Float) -> Unit)?
+        settings: AppSettings,
+        onProgress: ((Float) -> Unit)?,
+        onDetail: ((String) -> Unit)?
     ): SpeechRecognition = coroutineScope {
-        val isQwen3 = activeSource == TranscriptSource.QWEN3
-        // 并行路数：普通引擎固定 2 路；QWEN3 仅在高 RAM 设备（≥8GB）放开 2 路，低内存保持单路防 OOM
+        val isHeavy = activeSource == TranscriptSource.QWEN3 || activeSource == TranscriptSource.COHERE
         val maxWorkers = when {
-            !isQwen3 -> VAD_PARALLEL_WORKERS
-            isHighRamDevice() -> QWEN3_PARALLEL_WORKERS_HIGH_RAM
+            !isHeavy -> VAD_PARALLEL_WORKERS
+            isHighRamDevice() -> HEAVY_PARALLEL_WORKERS_HIGH_RAM
             else -> 1
         }
-        Log.i(TAG, "VAD 分段识别: ${chunks.size} 段 / 并行路数=$maxWorkers / 引擎=$activeName / 高内存设备=$highRamDevice")
+        Log.i(TAG, "VAD 分段识别: ${chunks.size} 段 / 并行路数=$maxWorkers / 引擎=$activeName / 高内存=$highRamDevice")
+        onDetail?.invoke("共切分 ${chunks.size} 段语音，开始识别…")
 
         val texts = arrayOfNulls<String>(chunks.size)
         val done = java.util.concurrent.atomic.AtomicInteger(0)
-        val gate = kotlinx.coroutines.sync.Semaphore(maxWorkers)
+        val gate = Semaphore(maxWorkers)
         val jobs = chunks.mapIndexed { idx, chunk ->
             async(Dispatchers.Default) {
                 gate.withPermit {
+                    coroutineContext.ensureActive()
                     val stream = rec.createStream()
                     try {
+                        applyStreamOptions(stream, settings)
                         stream.acceptWaveform(samples.copyOfRange(chunk.start, chunk.end), SAMPLE_RATE)
                         rec.decode(stream)
                         texts[idx] = rec.getResult(stream).text.trim()
@@ -221,6 +303,7 @@ class SpeechRecognizer(
                     }
                     val n = done.incrementAndGet()
                     onProgress?.invoke(n.toFloat() / chunks.size)
+                    onDetail?.invoke("已识别 $n / ${chunks.size} 段")
                 }
             }
         }
@@ -243,74 +326,84 @@ class SpeechRecognizer(
         SpeechRecognition(sb.toString().ifBlank { "（未能识别到语音内容）" }, segments)
     }
 
-    /** Qwen3-ASR 专用（无 VAD 时的回落）：30s 硬窗分段识别 + 文本顺序拼接。 */
-    private fun recognizePcmChunked(rec: OfflineRecognizer, samples: FloatArray, onProgress: ((Float) -> Unit)?): String {
-        val totalChunks = (samples.size + QWEN3_WINDOW_SAMPLES - 1) / QWEN3_WINDOW_SAMPLES
-        Log.i(TAG, "Qwen3 长音频分段识别: ${samples.size / SAMPLE_RATE}s → $totalChunks 段 × ${QWEN3_WINDOW_SAMPLES / SAMPLE_RATE}s")
+    /** 自回归大模型专用（无 VAD 时的回落）：30s 硬窗分段识别 + 文本顺序拼接 + 粗粒度时间轴。 */
+    private suspend fun recognizePcmChunked(
+        rec: OfflineRecognizer,
+        samples: FloatArray,
+        settings: AppSettings,
+        onProgress: ((Float) -> Unit)?,
+        onDetail: ((String) -> Unit)?
+    ): SpeechRecognition {
+        val totalChunks = (samples.size + AUTOREGRESSIVE_WINDOW_SAMPLES - 1) / AUTOREGRESSIVE_WINDOW_SAMPLES
+        Log.i(TAG, "$activeName 长音频分段识别: ${samples.size / SAMPLE_RATE}s → $totalChunks 段 × 30s")
         val sb = StringBuilder()
+        val segments = mutableListOf<TranscriptSegment>()
         for (i in 0 until totalChunks) {
-            val start = i * QWEN3_WINDOW_SAMPLES
-            val end = minOf(start + QWEN3_WINDOW_SAMPLES, samples.size)
+            coroutineContext.ensureActive()
+            val start = i * AUTOREGRESSIVE_WINDOW_SAMPLES
+            val end = minOf(start + AUTOREGRESSIVE_WINDOW_SAMPLES, samples.size)
             val stream = rec.createStream()
-            try {
+            val piece = try {
+                applyStreamOptions(stream, settings)
                 stream.acceptWaveform(samples.copyOfRange(start, end), SAMPLE_RATE)
                 rec.decode(stream)
-                sb.append(rec.getResult(stream).text)
+                rec.getResult(stream).text.trim()
             } finally {
                 stream.release()
             }
+            if (piece.isNotBlank()) {
+                if (sb.isNotEmpty()) sb.append('\n')
+                sb.append(piece)
+                segments += TranscriptSegment(
+                    startMs = start * 1000L / SAMPLE_RATE,
+                    endMs = end * 1000L / SAMPLE_RATE,
+                    text = piece
+                )
+            }
             onProgress?.invoke((i + 1).toFloat() / totalChunks)
+            onDetail?.invoke("分段识别 ${i + 1} / $totalChunks")
         }
-        return sb.toString().ifBlank { "（未能识别到语音内容）" }
+        return SpeechRecognition(sb.toString().ifBlank { "（未能识别到语音内容）" }, segments)
     }
 
     private fun recognizePcmCloud(samples: FloatArray, settings: AppSettings, onProgress: ((Float) -> Unit)?): String {
+        if (settings.cloudApiUrl.isBlank()) throw IllegalArgumentException("请先在设置中填写云端 API URL")
         onProgress?.invoke(0.1f)
         val wavBytes = encodeWav(samples)
         onProgress?.invoke(0.3f)
 
-        val requestBody = okhttp3.MultipartBody.Builder()
-            .setType(okhttp3.MultipartBody.FORM)
-            .addFormDataPart("model", settings.cloudModelName)
+        val bodyBuilder = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("model", settings.cloudModelName.ifBlank { "whisper-1" })
             .addFormDataPart(
                 "file",
                 "audio.wav",
                 wavBytes.toRequestBody("audio/wav".toMediaTypeOrNull())
             )
-            .build()
+        if (settings.language != "auto" && settings.language != "yue") {
+            bodyBuilder.addFormDataPart("language", settings.language)
+        }
 
-        val requestBuilder = okhttp3.Request.Builder()
-            .url(settings.cloudApiUrl)
-            .post(requestBody)
+        val requestBuilder = Request.Builder()
+            .url(settings.cloudApiUrl.trim())
+            .post(bodyBuilder.build())
         if (settings.cloudApiKey.isNotBlank()) {
-            requestBuilder.header("Authorization", "Bearer ${settings.cloudApiKey}")
+            requestBuilder.header("Authorization", "Bearer ${settings.cloudApiKey.trim()}")
         }
 
-        val client = okhttp3.OkHttpClient.Builder()
-            .connectTimeout(45, java.util.concurrent.TimeUnit.SECONDS)
-            .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
-            .build()
-
-        val response = client.newCall(requestBuilder.build()).execute()
-        onProgress?.invoke(0.8f)
-
-        if (!response.isSuccessful) {
-            throw Exception("云端 ASR 请求失败: HTTP ${response.code} ${response.message}")
+        cloudClient.newCall(requestBuilder.build()).execute().use { response ->
+            onProgress?.invoke(0.85f)
+            val responseBody = response.body?.string() ?: throw Exception("云端 ASR 响应为空")
+            if (!response.isSuccessful) {
+                throw Exception("云端 ASR 请求失败: HTTP ${response.code} ${responseBody.take(180)}")
+            }
+            val parsed = runCatching {
+                cloudJson.decodeFromString<CloudAsrResponse>(responseBody).text
+            }.getOrNull()
+            val text = if (!parsed.isNullOrBlank()) parsed else responseBody.trim()
+            onProgress?.invoke(1.0f)
+            return text.ifBlank { "（未能识别到语音内容）" }
         }
-
-        val responseBody = response.body?.string() ?: throw Exception("云端 ASR 响应为空")
-        val textMatch = Regex("\"text\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"").find(responseBody)
-        val text = if (textMatch != null) {
-            textMatch.groupValues[1]
-                .replace("\\n", "\n")
-                .replace("\\t", "\t")
-                .replace("\\\"", "\"")
-                .replace("\\\\", "\\")
-        } else {
-            responseBody
-        }
-        onProgress?.invoke(1.0f)
-        return text.ifBlank { "（未能识别到语音内容）" }
     }
 
     private fun encodeWav(samples: FloatArray): ByteArray {
@@ -327,8 +420,8 @@ class SpeechRecognizer(
         header.putInt(chunkSize)
         header.put("WAVE".toByteArray())
         header.put("fmt ".toByteArray())
-        header.putInt(16) // SubChunk1Size
-        header.putShort(1.toShort()) // AudioFormat (1 = PCM)
+        header.putInt(16)
+        header.putShort(1.toShort())
         header.putShort(channels.toShort())
         header.putInt(sampleRate)
         header.putInt(byteRate)
@@ -361,24 +454,96 @@ class SpeechRecognizer(
 
     private fun build(spec: AsrModelSpec, language: String, threads: Int, provider: String): OfflineRecognizer {
         return if (spec.bundled) {
-            // 内置模型：从 APK assets 加载。目前仅 SenseVoice 内置。
             when (spec.engine) {
                 AsrEngine.SENSEVOICE -> buildBundledSenseVoice(language, threads, provider)
                 AsrEngine.WHISPER -> buildBundledWhisper(spec.id, language, threads, provider)
                 else -> throw IllegalStateException("${spec.engine} 引擎无内置版本")
             }
         } else {
-            // 下载模型：从手机存储文件系统绝对路径加载（支持递归子文件夹）。
             val dir = modelManager.modelDir(spec)
             val allFiles = dir.walkTopDown().filter { it.isFile && !it.name.contains(".part") && !it.name.endsWith(".tmp") }.toList()
             require(allFiles.isNotEmpty()) { "模型目录为空: ${dir.absolutePath}" }
             when (spec.engine) {
+                AsrEngine.COHERE -> buildCohereFromFiles(allFiles, language, threads, provider)
+                AsrEngine.FIRERED_CTC -> buildFireRedCtcFromFiles(allFiles, threads, provider)
+                AsrEngine.FIRERED_AED -> buildFireRedAedFromFiles(allFiles, threads, provider)
                 AsrEngine.WHISPER -> buildWhisperFromFiles(allFiles, language, threads, provider)
                 AsrEngine.SENSEVOICE -> buildSenseVoiceFromFiles(allFiles, language, threads, provider)
                 AsrEngine.PARAFORMER -> buildParaformerFromFiles(allFiles, threads, provider)
                 AsrEngine.QWEN3 -> buildQwen3FromFiles(dir, allFiles, threads, provider)
             }
         }
+    }
+
+    /**
+     * Cohere Transcribe 2.0 Nano (450M int8)：
+     * 支持官方 cohere-encoder.int8.onnx / cohere-decoder.int8.onnx 与社区 encoder.onnx / decoder.onnx。
+     * 语种支持 14 国语言 + auto（粤语自动回落为中文 zh）。
+     */
+    private fun buildCohereFromFiles(files: List<File>, language: String, threads: Int, provider: String): OfflineRecognizer {
+        val encoder = (files.firstOrNull { it.name.contains("encoder") && it.name.endsWith(".int8.onnx") }
+            ?: files.first { it.name.contains("encoder") && it.name.endsWith(".onnx") }).absolutePath
+        val decoder = (files.firstOrNull { it.name.contains("decoder") && it.name.endsWith(".int8.onnx") }
+            ?: files.first { it.name.contains("decoder") && it.name.endsWith(".onnx") }).absolutePath
+        val tokens = files.first { it.name.endsWith("tokens.txt") }.absolutePath
+
+        val safeLang = when {
+            language.lowercase() in COHERE_SUPPORTED_LANGS -> language.lowercase()
+            language.equals("yue", ignoreCase = true) -> "zh"
+            else -> "auto"
+        }
+
+        val modelConfig = OfflineModelConfig().apply {
+            cohereTranscribe = OfflineCohereTranscribeModelConfig().apply {
+                this.encoder = encoder
+                this.decoder = decoder
+                this.language = safeLang
+                usePunct = true
+                useItn = true
+            }
+            this.tokens = tokens
+            numThreads = threads
+            debug = false
+            this.provider = provider
+        }
+        return OfflineRecognizer(config = recognizerConfig(modelConfig))
+    }
+
+    /** FireRedASR2 CTC（中英 + 20+ 方言/口音 + 歌声）：model.int8.onnx + tokens.txt。 */
+    private fun buildFireRedCtcFromFiles(files: List<File>, threads: Int, provider: String): OfflineRecognizer {
+        val model = (files.firstOrNull { it.name.endsWith(".int8.onnx") }
+            ?: files.first { it.name.endsWith(".onnx") }).absolutePath
+        val tokens = files.first { it.name.endsWith("tokens.txt") }.absolutePath
+        val modelConfig = OfflineModelConfig().apply {
+            fireRedAsrCtc = OfflineFireRedAsrCtcModelConfig().apply {
+                this.model = model
+            }
+            this.tokens = tokens
+            numThreads = threads
+            debug = false
+            this.provider = provider
+        }
+        return OfflineRecognizer(config = recognizerConfig(modelConfig))
+    }
+
+    /** FireRedASR2 AED（编码器+解码器版）：encoder + decoder + tokens.txt。 */
+    private fun buildFireRedAedFromFiles(files: List<File>, threads: Int, provider: String): OfflineRecognizer {
+        val encoder = (files.firstOrNull { it.name.contains("encoder") && it.name.endsWith(".int8.onnx") }
+            ?: files.first { it.name.contains("encoder") && it.name.endsWith(".onnx") }).absolutePath
+        val decoder = (files.firstOrNull { it.name.contains("decoder") && it.name.endsWith(".int8.onnx") }
+            ?: files.first { it.name.contains("decoder") && it.name.endsWith(".onnx") }).absolutePath
+        val tokens = files.first { it.name.endsWith("tokens.txt") }.absolutePath
+        val modelConfig = OfflineModelConfig().apply {
+            fireRedAsr = OfflineFireRedAsrModelConfig().apply {
+                this.encoder = encoder
+                this.decoder = decoder
+            }
+            this.tokens = tokens
+            numThreads = threads
+            debug = false
+            this.provider = provider
+        }
+        return OfflineRecognizer(config = recognizerConfig(modelConfig))
     }
 
     private fun buildBundledSenseVoice(language: String, threads: Int, provider: String): OfflineRecognizer {
@@ -400,13 +565,6 @@ class SpeechRecognizer(
         return OfflineRecognizer(context.assets, recognizerConfig(modelConfig))
     }
 
-    /**
-     * 内置 Whisper（从 APK assets 加载）。assets 目录约定：
-     *   models/<id>/<前缀>-encoder.int8.onnx
-     *   models/<id>/<前缀>-decoder.int8.onnx
-     *   models/<id>/<前缀>-tokens.txt
-     * 文件名不固定，按 encoder/decoder/tokens.txt 关键字识别。
-     */
     private fun buildBundledWhisper(specId: String, language: String, threads: Int, provider: String): OfflineRecognizer {
         val dir = "models/$specId"
         val names = context.assets.list(dir)?.toSet()
@@ -426,7 +584,6 @@ class SpeechRecognizer(
             debug = false
             this.provider = provider
         }
-        // 用 AssetManager 构造 → 从 assets 相对路径加载
         return OfflineRecognizer(context.assets, recognizerConfig(modelConfig))
     }
 
@@ -446,7 +603,6 @@ class SpeechRecognizer(
             debug = false
             this.provider = provider
         }
-        // AssetManager 为 null → 从文件系统绝对路径加载
         return OfflineRecognizer(config = recognizerConfig(modelConfig))
     }
 
@@ -467,7 +623,6 @@ class SpeechRecognizer(
         return OfflineRecognizer(config = recognizerConfig(modelConfig))
     }
 
-    /** Paraformer（中英粤三语）：model.int8.onnx（优先 int8）+ tokens.txt，自带标点。 */
     private fun buildParaformerFromFiles(files: List<File>, threads: Int, provider: String): OfflineRecognizer {
         val model = (files.firstOrNull { it.name.endsWith(".int8.onnx") }
             ?: files.first { it.name.endsWith(".onnx") }).absolutePath
@@ -484,7 +639,6 @@ class SpeechRecognizer(
         return OfflineRecognizer(config = recognizerConfig(modelConfig))
     }
 
-    /** Qwen3-ASR（LLM 听写）：conv_frontend + encoder + decoder + tokenizer 目录。 */
     private fun buildQwen3FromFiles(modelDir: File, files: List<File>, threads: Int, provider: String): OfflineRecognizer {
         val conv = files.first { it.name == "conv_frontend.onnx" }.absolutePath
         val encoder = files.first {

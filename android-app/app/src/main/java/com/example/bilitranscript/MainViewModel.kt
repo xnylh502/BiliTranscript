@@ -5,22 +5,25 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.net.URLDecoder
 
 /**
- * 首页 ViewModel：链接输入 + 提取 + 结果展示，全部走共享 [TranscriptionPipeline]。
- *
- * ## UI 状态分区（Compose 重组性能关键）
- * 不按「单一 UiState」暴露，而是按**更新频率**拆成三条独立 StateFlow：
- *  - [videoUrl]：打字高频 → 只有输入卡重组；
- *  - [progressUi]：识别进度/引擎状态高频 → 只有进度区与按钮重组；
- *  - [resultUi]：结果大块低频 → 千字文本不参与上述任何重组。
- * 这样打字、识别进度刷新、结果展示互不拖慢，按钮交互保持流畅。
+ * 首页及全局协调 ViewModel（v3）：
+ *  - 状态按更新频率分流，保障 Compose 高刷流畅
+ *  - 支持可取消的视频链接提取 & 本地音视频文件离线转文字
+ *  - 集成静默 GitHub Release 更新检测与 APK 安装
+ *  - 统一底部悬浮胶囊 Toast 通知
  */
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -34,39 +37,55 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val history: StateFlow<List<HistoryRecord>> = historyRepo.records
     val modelStatuses: StateFlow<List<ModelStatus>> = modelManager.statuses
 
-    /** 输入框链接（打字高频，独立 flow）。 */
     private val _videoUrl = MutableStateFlow("")
     val videoUrl: StateFlow<String> = _videoUrl
 
-    /** 进度/引擎区（识别中高频更新）。 */
     private val _progressUi = MutableStateFlow(ProgressUi())
     val progressUi: StateFlow<ProgressUi> = _progressUi
 
-    /** 结果区（低频大块文本；null = 无结果）。 */
     private val _resultUi = MutableStateFlow<ResultUi?>(null)
     val resultUi: StateFlow<ResultUi?> = _resultUi
 
-    /** 最近一次结果（含时间轴，供导出 SRT） */
+    private val _toastUi = MutableStateFlow(ToastUi())
+    val toastUi: StateFlow<ToastUi> = _toastUi
+
+    private val _updateUi = MutableStateFlow(UpdateUi())
+    val updateUi: StateFlow<UpdateUi> = _updateUi
+
     var lastOutcome: TranscriptOutcome? = null
         private set
 
+    private var extractJob: Job? = null
+    private var updateDownloadJob: Job? = null
+
     init {
-        // 全部重活（DB 加载、缓存清扫、模型目录扫描、引擎加载）放 IO，启动不卡主线程
         viewModelScope.launch(Dispatchers.IO) {
             historyRepo.load()
             TranscriptionPipeline.sweepCache(app)
             modelManager.refresh()
-            val ready = AppGraph.recognizer(app).ensureReady(settingsRepo.settings.value)
-            val engineName = AppGraph.recognizer(app).getEngineName()
+            val cur = settingsRepo.settings.value
+            val rec = AppGraph.recognizer(app)
+            val ready = rec.ensureReady(cur)
+            val engineName = rec.getEngineName()
             if (engineName.contains("已安全降级")) {
                 settingsRepo.update { it.copy(selectedModelId = ModelManager.BUNDLED_SENSEVOICE.id) }
             }
             _progressUi.value = _progressUi.value.copy(
                 engineReady = ready,
                 engineName = engineName,
-                statusText = if (ready) "引擎已就绪，可以开始提取" else "引擎初始化失败"
+                providerLabel = rec.getProviderLabel(),
+                statusText = if (ready) "引擎已就绪" else "引擎初始化失败"
             )
+            if (cur.checkUpdateOnLaunch) {
+                checkForUpdates(manual = false)
+            }
         }
+    }
+
+    fun toast(message: String) {
+        if (message.isBlank()) return
+        val nextSeq = _toastUi.value.seq + 1
+        _toastUi.value = ToastUi(message = message, seq = nextSeq)
     }
 
     fun onUrlChange(url: String) {
@@ -76,25 +95,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** 预填链接（来自分享/剪贴板），可选自动开提。 */
     fun prefill(url: String, autoStart: Boolean) {
         _videoUrl.value = url
         if (_progressUi.value.error != null) {
             _progressUi.value = _progressUi.value.copy(error = null)
         }
-        if (autoStart && url.isNotBlank()) extractTranscript()
+        if (autoStart && url.isNotBlank()) extractTranscript(url)
     }
 
-    fun extractTranscript() {
-        val url = _videoUrl.value.trim()
-        if (url.isBlank() || _progressUi.value.isLoading) return
+    /** 发起链接提取任务（可随时通过 [cancelExtraction] 中断）。 */
+    fun extractTranscript(overrideUrl: String? = null) {
+        val url = (overrideUrl ?: _videoUrl.value).trim()
+        if (url.isBlank()) {
+            toast("请先粘贴视频链接")
+            return
+        }
+        if (overrideUrl != null) _videoUrl.value = url
+        if (_progressUi.value.isLoading) return
 
-        viewModelScope.launch {
+        val started = System.currentTimeMillis()
+        extractJob = viewModelScope.launch {
             _progressUi.value = _progressUi.value.copy(
                 isLoading = true,
-                statusText = "正在解析链接...",
-                progress = 0.02f,
-                phase = "解析中",
+                statusText = "正在解析链接…",
+                progress = 0.03f,
+                phase = "解析链接",
+                startedAtMs = started,
                 error = null
             )
             _resultUi.value = null
@@ -106,55 +132,138 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         phase = phase
                     )
                 }
-
-                lastOutcome = outcome
-                _resultUi.value = ResultUi(
-                    title = outcome.title,
-                    transcript = outcome.text,
-                    wordCount = outcome.wordCount,
-                    sourceLabel = outcome.source.label,
-                    hasTimeline = outcome.hasTimeline
-                )
+                handleOutcome(outcome)
+            } catch (_: CancellationException) {
                 _progressUi.value = _progressUi.value.copy(
                     isLoading = false,
-                    statusText = "提取完成！来源：${outcome.source.label}"
+                    progress = 0f,
+                    phase = "",
+                    startedAtMs = 0L,
+                    statusText = "已取消提取"
                 )
-
-                // 自动入库历史
-                if (settingsRepo.settings.value.saveHistory) {
-                    historyRepo.add(
-                        HistoryRecord(
-                            id = historyRepo.newId(),
-                            bvid = outcome.bvid,
-                            title = outcome.title,
-                            text = outcome.text,
-                            wordCount = outcome.wordCount,
-                            durationSec = outcome.durationSec,
-                            source = outcome.source.label,
-                            createdAt = System.currentTimeMillis()
-                        )
-                    )
-                }
-
-                // 自动复制
-                if (settingsRepo.settings.value.autoCopy) copyToClipboard()
-
             } catch (e: Exception) {
                 _progressUi.value = _progressUi.value.copy(
                     isLoading = false,
                     statusText = "",
                     progress = 0f,
                     phase = "",
-                    error = "提取失败: ${e.message}"
+                    startedAtMs = 0L,
+                    error = e.message ?: "提取失败，请稍后重试"
                 )
             }
         }
     }
 
+    /** 直接从本地音频 / 视频文件（MP3 / M4A / WAV / MP4 / MOV 等）离线转文字。 */
+    fun extractLocalFile(uri: Uri) {
+        if (_progressUi.value.isLoading) {
+            toast("当前已有提取任务正在进行")
+            return
+        }
+        val (displayName, sizeBytes) = queryUriMeta(uri)
+        val started = System.currentTimeMillis()
+        extractJob = viewModelScope.launch {
+            _progressUi.value = _progressUi.value.copy(
+                isLoading = true,
+                statusText = "正在解码本地音视频…",
+                progress = 0.04f,
+                phase = "读取本地文件",
+                startedAtMs = started,
+                error = null
+            )
+            _resultUi.value = null
+
+            try {
+                val outcome = pipeline.extractFromLocalUri(uri, displayName, sizeBytes) { fraction, phase ->
+                    _progressUi.value = _progressUi.value.copy(
+                        progress = fraction.coerceIn(0f, 1f),
+                        phase = phase
+                    )
+                }
+                handleOutcome(outcome)
+            } catch (_: CancellationException) {
+                _progressUi.value = _progressUi.value.copy(
+                    isLoading = false,
+                    progress = 0f,
+                    phase = "",
+                    startedAtMs = 0L,
+                    statusText = "已取消提取"
+                )
+            } catch (e: Exception) {
+                _progressUi.value = _progressUi.value.copy(
+                    isLoading = false,
+                    statusText = "",
+                    progress = 0f,
+                    phase = "",
+                    startedAtMs = 0L,
+                    error = e.message ?: "本地文件转写失败"
+                )
+            }
+        }
+    }
+
+    private suspend fun handleOutcome(outcome: TranscriptOutcome) {
+        lastOutcome = outcome
+        _resultUi.value = ResultUi(
+            title = outcome.title,
+            transcript = outcome.text,
+            segments = outcome.segments,
+            wordCount = outcome.wordCount,
+            durationSec = outcome.durationSec,
+            sourceLabel = outcome.source.label,
+            platform = outcome.platform,
+            elapsedMs = outcome.elapsedMs,
+            bvid = outcome.bvid
+        )
+        _progressUi.value = _progressUi.value.copy(
+            isLoading = false,
+            progress = 1f,
+            phase = "完成",
+            startedAtMs = 0L,
+            statusText = "提取完成 · ${outcome.source.label}"
+        )
+
+        if (settingsRepo.settings.value.saveHistory) {
+            historyRepo.add(
+                HistoryRecord(
+                    id = historyRepo.newId(),
+                    bvid = outcome.bvid,
+                    title = outcome.title,
+                    text = outcome.text,
+                    wordCount = outcome.wordCount,
+                    durationSec = outcome.durationSec,
+                    source = outcome.source.label,
+                    createdAt = System.currentTimeMillis(),
+                    segments = outcome.segments
+                )
+            )
+        }
+
+        if (settingsRepo.settings.value.autoCopy) {
+            copyText(outcome.text, "提取完成，已自动复制到剪贴板")
+        } else {
+            toast("提取完成 · 共 ${outcome.wordCount} 字")
+        }
+    }
+
+    /** 立即取消正在运行的提取任务。 */
+    fun cancelExtraction() {
+        if (extractJob?.isActive == true) {
+            extractJob?.cancel()
+            extractJob = null
+            toast("已取消提取")
+        }
+    }
+
     fun copyToClipboard() {
         val text = _resultUi.value?.transcript ?: return
+        copyText(text, "已复制全文到剪贴板")
+    }
+
+    fun copyText(text: String, toastMsg: String = "已复制到剪贴板") {
+        if (text.isBlank()) return
         clipboard().setPrimaryClip(ClipData.newPlainText("文案", text))
-        _progressUi.value = _progressUi.value.copy(statusText = "已复制到剪贴板")
+        toast(toastMsg)
     }
 
     fun shareTranscript() {
@@ -168,25 +277,67 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         app.startActivity(Intent.createChooser(intent, "分享文案").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }
 
-    fun clearResult() {
+    fun newSession() {
         lastOutcome = null
         _resultUi.value = null
+        _videoUrl.value = ""
         _progressUi.value = _progressUi.value.copy(
-            statusText = "", progress = 0f, phase = "", error = null
+            statusText = "",
+            progress = 0f,
+            phase = "",
+            error = null
         )
     }
 
-    /** 从历史打开一条，直接展示其文案。 */
+    /** 从历史打开一条记录（保留持久化的时间轴与 SRT/MD 导出能力）。 */
     fun openHistory(record: HistoryRecord) {
-        lastOutcome = null
+        val platform = when {
+            record.bvid.startsWith("dy_") -> "抖音"
+            record.bvid.startsWith("xhs_") -> "小红书"
+            record.bvid.startsWith("ks_") -> "快手"
+            record.bvid.startsWith("local_") -> "本地文件"
+            record.bvid.startsWith("BV") -> "B站"
+            else -> ""
+        }
+        lastOutcome = TranscriptOutcome(
+            title = record.title,
+            bvid = record.bvid,
+            durationSec = record.durationSec,
+            text = record.text,
+            segments = record.segments,
+            source = TranscriptSource.entries.firstOrNull { it.label == record.source } ?: TranscriptSource.SENSEVOICE,
+            usedVocalSeparation = false,
+            platform = platform
+        )
         _resultUi.value = ResultUi(
             title = record.title,
             transcript = record.text,
+            segments = record.segments,
             wordCount = record.wordCount,
+            durationSec = record.durationSec,
             sourceLabel = record.source,
-            hasTimeline = false
+            platform = platform,
+            elapsedMs = 0L,
+            bvid = record.bvid
         )
         _progressUi.value = _progressUi.value.copy(statusText = "来自历史记录", error = null)
+    }
+
+    /** 用当前所选的新引擎（如 Cohere 2 Nano）重新提取一条历史视频。 */
+    fun reExtractFromHistory(record: HistoryRecord): Boolean {
+        val url = when {
+            record.bvid.startsWith("dy_") -> runCatching { URLDecoder.decode(record.bvid.substring(3), "UTF-8") }.getOrNull()
+            record.bvid.startsWith("xhs_") -> runCatching { URLDecoder.decode(record.bvid.substring(4), "UTF-8") }.getOrNull()
+            record.bvid.startsWith("ks_") -> runCatching { URLDecoder.decode(record.bvid.substring(3), "UTF-8") }.getOrNull()
+            record.bvid.startsWith("BV") -> "https://www.bilibili.com/video/${record.bvid}"
+            else -> null
+        }
+        if (url.isNullOrBlank()) {
+            toast("本地文件记录无法重新拉取，请重新选择文件")
+            return false
+        }
+        prefill(url, autoStart = true)
+        return true
     }
 
     // ---- 设置 ----
@@ -194,92 +345,216 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val current = settingsRepo.settings.value
             val next = transform(current)
-
-            // 设置**先落库**：开关/语言的视觉反馈立即生效，UI 零等待。
             settingsRepo.update { next }
 
-            // 只有「引擎相关」字段变化才需要重载引擎（239MB 模型，IO 秒级）。
-            // 重载放后台异步追赶——引擎状态条显示「加载中」直到就绪，
-            // 不再出现「点一下语言/NNAPI 要等模型重载完才看到反馈」的卡死感。
             val engineChanged = current.selectedModelId != next.selectedModelId ||
-                    current.language != next.language ||
-                    current.numThreads != next.numThreads ||
-                    current.useNnapi != next.useNnapi ||
-                    current.useCloudModel != next.useCloudModel ||
-                    current.cloudApiUrl != next.cloudApiUrl ||
-                    current.cloudModelName != next.cloudModelName
+                current.language != next.language ||
+                current.numThreads != next.numThreads ||
+                current.inferenceProvider != next.inferenceProvider ||
+                current.vadSegment != next.vadSegment ||
+                current.useCloudModel != next.useCloudModel ||
+                current.cloudApiUrl != next.cloudApiUrl ||
+                current.cloudModelName != next.cloudModelName
             if (!engineChanged) return@launch
 
             _progressUi.value = _progressUi.value.copy(engineReady = false)
-            val ready = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                AppGraph.recognizer(app).ensureReady(next)
-            }
-            val engineName = AppGraph.recognizer(app).getEngineName()
+            val rec = AppGraph.recognizer(app)
+            val ready = withContext(Dispatchers.IO) { rec.ensureReady(next) }
+            val engineName = rec.getEngineName()
             if (engineName.contains("已安全降级")) {
                 settingsRepo.update { next.copy(selectedModelId = ModelManager.BUNDLED_SENSEVOICE.id) }
             }
             _progressUi.value = _progressUi.value.copy(
                 engineReady = ready,
-                engineName = engineName
+                engineName = engineName,
+                providerLabel = rec.getProviderLabel()
             )
         }
     }
 
     // ---- 模型仓库 ----
-    fun selectModel(id: String) = updateSettings { it.copy(selectedModelId = id) }
+    fun selectModel(id: String) {
+        updateSettings { it.copy(selectedModelId = id, useCloudModel = false) }
+        val name = modelManager.specById(id)?.name ?: id
+        toast("已切换模型：$name")
+    }
 
     fun downloadModel(spec: AsrModelSpec) = viewModelScope.launch {
-        val ok = modelManager.download(spec)
-        _progressUi.value = _progressUi.value.copy(
-            statusText = if (ok) "${spec.name} 下载完成并已自动选用" else "${spec.name} 下载失败，请重试"
-        )
-        if (ok) {
-            selectModel(spec.id)
+        try {
+            val ok = modelManager.download(spec)
+            if (ok) {
+                toast("${spec.name} 下载完成并已启用")
+                selectModel(spec.id)
+            } else {
+                toast("${spec.name} 下载失败，可重试或导入压缩包")
+            }
+        } catch (_: CancellationException) {
+            toast("已暂停下载 ${spec.name}（下次可断点续传）")
         }
     }
 
-    fun importModel(spec: AsrModelSpec, uri: android.net.Uri) = viewModelScope.launch {
+    fun cancelModelDownload(specId: String) {
+        modelManager.cancelDownload(specId)
+        toast("已取消下载，保留断点分段")
+    }
+
+    fun importModel(spec: AsrModelSpec, uri: Uri) = viewModelScope.launch {
         val ok = modelManager.importFromArchive(spec, uri)
-        _progressUi.value = _progressUi.value.copy(
-            statusText = if (ok) "${spec.name} 导入成功" else "${spec.name} 导入失败"
-        )
-        if (ok) selectModel(spec.id)
+        if (ok) {
+            toast("${spec.name} 导入成功并已启用")
+            selectModel(spec.id)
+        } else {
+            toast("${spec.name} 导入失败，请检查压缩包内容")
+        }
     }
 
     fun deleteModel(spec: AsrModelSpec) = viewModelScope.launch {
         modelManager.delete(spec)
+        toast("已删除 ${spec.name}")
         if (settingsRepo.settings.value.selectedModelId == spec.id) {
-            updateSettings { it.copy(selectedModelId = "sensevoice") }
+            updateSettings { it.copy(selectedModelId = ModelManager.BUNDLED_SENSEVOICE.id) }
         }
     }
 
-    fun refreshModels() = modelManager.refresh()
+    fun modelInstalledBytes(spec: AsrModelSpec): Long = modelManager.installedSizeBytes(spec)
+
+    // ---- 应用内更新 ----
+    fun checkForUpdates(manual: Boolean = false) = viewModelScope.launch {
+        if (manual) _updateUi.value = _updateUi.value.copy(checking = true, error = null)
+        val rel = AppUpdater.checkLatest()
+        if (rel != null) {
+            _updateUi.value = _updateUi.value.copy(
+                release = rel,
+                checking = false,
+                bannerDismissed = false,
+                showDialog = manual,
+                error = null
+            )
+        } else {
+            _updateUi.value = _updateUi.value.copy(checking = false)
+            if (manual) toast("当前已是最新版本 v${BuildConfig.VERSION_NAME}")
+        }
+    }
+
+    fun dismissUpdateBanner() {
+        _updateUi.value = _updateUi.value.copy(bannerDismissed = true)
+    }
+
+    fun openUpdateDialog() {
+        _updateUi.value = _updateUi.value.copy(showDialog = true, error = null)
+    }
+
+    fun closeUpdateDialog() {
+        _updateUi.value = _updateUi.value.copy(showDialog = false)
+    }
+
+    fun downloadAndInstallUpdate() {
+        val rel = _updateUi.value.release ?: return
+        if (!rel.canDirectDownload) {
+            AppUpdater.openReleasePage(app, rel.pageUrl)
+            return
+        }
+        if (updateDownloadJob?.isActive == true) return
+        updateDownloadJob = viewModelScope.launch {
+            _updateUi.value = _updateUi.value.copy(downloading = true, downloadProgress = 0f, error = null)
+            try {
+                val apk = AppUpdater.downloadApk(app, rel) { p ->
+                    _updateUi.value = _updateUi.value.copy(downloadProgress = p)
+                }
+                _updateUi.value = _updateUi.value.copy(downloading = false, downloadProgress = 1f, showDialog = false)
+                AppUpdater.installApk(app, apk)
+            } catch (_: CancellationException) {
+                _updateUi.value = _updateUi.value.copy(downloading = false, downloadProgress = 0f)
+            } catch (e: Exception) {
+                _updateUi.value = _updateUi.value.copy(
+                    downloading = false,
+                    error = "下载失败：${e.message}，可点击前往浏览器下载"
+                )
+            }
+        }
+    }
+
+    fun cancelUpdateDownload() {
+        updateDownloadJob?.cancel()
+        updateDownloadJob = null
+        _updateUi.value = _updateUi.value.copy(downloading = false, downloadProgress = 0f)
+    }
 
     // ---- 历史 ----
-    fun deleteHistory(id: String) = viewModelScope.launch { historyRepo.delete(id) }
-    fun toggleFavorite(id: String) = viewModelScope.launch { historyRepo.toggleFavorite(id) }
-    fun clearHistory() = viewModelScope.launch { historyRepo.clearAll() }
+    fun deleteHistory(id: String) = viewModelScope.launch {
+        historyRepo.delete(id)
+        toast("已删除记录")
+    }
+
+    fun toggleFavorite(id: String) = viewModelScope.launch {
+        historyRepo.toggleFavorite(id)
+    }
+
+    fun clearHistory() = viewModelScope.launch {
+        historyRepo.clearAll()
+        toast("已清空历史记录")
+    }
+
+    private fun queryUriMeta(uri: Uri): Pair<String, Long> {
+        var name = "本地音视频"
+        var size = -1L
+        runCatching {
+            app.contentResolver.query(uri, null, null, null, null)?.use { c ->
+                val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                if (c.moveToFirst()) {
+                    if (nameIdx >= 0) name = c.getString(nameIdx) ?: name
+                    if (sizeIdx >= 0) size = c.getLong(sizeIdx)
+                }
+            }
+        }
+        return name to size
+    }
 
     private fun clipboard(): ClipboardManager =
         app.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
 }
 
-/** 进度/引擎区 UI 状态（识别中高频更新）。 */
 data class ProgressUi(
     val isLoading: Boolean = false,
     val progress: Float = 0f,
     val phase: String = "",
-    val statusText: String = "正在初始化...",
+    val startedAtMs: Long = 0L,
+    val statusText: String = "正在初始化…",
     val engineReady: Boolean = false,
     val engineName: String = "SenseVoice",
+    val providerLabel: String = InferenceProvider.CPU.label,
     val error: String? = null
 )
 
-/** 结果区 UI 状态（低频大块文本）。 */
 data class ResultUi(
     val title: String,
     val transcript: String,
+    val segments: List<TranscriptSegment>,
     val wordCount: Int,
+    val durationSec: Int,
     val sourceLabel: String?,
-    val hasTimeline: Boolean
+    val platform: String,
+    val elapsedMs: Long,
+    val bvid: String
+) {
+    val hasTimeline: Boolean get() = segments.isNotEmpty()
+    val estReadMinutes: Int get() = ((wordCount + 349) / 350).coerceAtLeast(1)
+}
+
+data class ToastUi(
+    val message: String = "",
+    val seq: Int = 0
 )
+
+data class UpdateUi(
+    val release: AppReleaseInfo? = null,
+    val bannerDismissed: Boolean = false,
+    val showDialog: Boolean = false,
+    val checking: Boolean = false,
+    val downloading: Boolean = false,
+    val downloadProgress: Float = 0f,
+    val error: String? = null
+) {
+    val showBanner: Boolean get() = release != null && !bannerDismissed
+}

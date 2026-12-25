@@ -10,6 +10,8 @@ import kotlinx.coroutines.launch
 // Mappers
 // =============================================================================
 
+private val segmentJson = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+
 fun HistoryRecordEntity.toDomain(): HistoryRecord = HistoryRecord(
     id = id,
     bvid = bvid,
@@ -19,7 +21,10 @@ fun HistoryRecordEntity.toDomain(): HistoryRecord = HistoryRecord(
     durationSec = durationSec,
     source = source,
     createdAt = createdAt,
-    favorite = favorite
+    favorite = favorite,
+    segments = if (segmentsJson.isBlank()) emptyList() else runCatching {
+        segmentJson.decodeFromString<List<com.example.bilitranscript.TranscriptSegment>>(segmentsJson)
+    }.getOrDefault(emptyList())
 )
 
 fun HistoryRecord.toEntity(): HistoryRecordEntity = HistoryRecordEntity(
@@ -31,7 +36,13 @@ fun HistoryRecord.toEntity(): HistoryRecordEntity = HistoryRecordEntity(
     durationSec = durationSec,
     source = source,
     createdAt = createdAt,
-    favorite = favorite
+    favorite = favorite,
+    segmentsJson = if (segments.isEmpty()) "" else runCatching {
+        segmentJson.encodeToString(
+            kotlinx.serialization.builtins.ListSerializer(com.example.bilitranscript.TranscriptSegment.serializer()),
+            segments
+        )
+    }.getOrDefault("")
 )
 
 // =============================================================================

@@ -1,27 +1,47 @@
 package com.example.bilitranscript
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Cloud
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -31,343 +51,367 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import com.example.bilitranscript.theme.ClaudeAccent
-import com.example.bilitranscript.theme.ClaudeAccentUltraLight
-import com.example.bilitranscript.theme.ClaudeBorder
-import com.example.bilitranscript.theme.ClaudeError
-import com.example.bilitranscript.theme.ClaudeSuccess
-import com.example.bilitranscript.theme.ClaudeSurfaceHover
-import com.example.bilitranscript.theme.ClaudeTextPrimary
-import com.example.bilitranscript.theme.ClaudeTextSecondary
-import com.example.bilitranscript.theme.ClaudeTextTertiary
-import com.example.bilitranscript.theme.ClaudeWarning
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.bilitranscript.theme.P
 
 /**
- * 液态玻璃风格的模型下拉选择栏。
- *
- * - 收起态：显示当前选中模型（档位徽标 / 大小 / 安装状态 / 下载进度）。
- * - 点击展开：按「内置 → 轻档 → 中档 → 重档」分组的玻璃面板列表。
- * - 长按任意模型：弹出详情（约 50 字介绍、大小、安装成功率）。
+ * 独立模型引擎库页面（支持 Cohere Transcribe 2.0 Nano、FireRedASR2、Fun-ASR-Nano、Paraformer、Qwen3-ASR 等）。
+ * 支持一键多段并行下载、即时取消（保留断点续传）、本地 .tar.bz2/.zip 导入、删除清理与后端概览。
  */
 @Composable
-fun LiquidGlassModelPicker(
-    statuses: List<ModelStatus>,
-    selectedId: String,
-    onSelect: (AsrModelSpec) -> Unit,
-    onDownload: (AsrModelSpec) -> Unit,
-    onImport: (AsrModelSpec) -> Unit,
-    onDelete: (AsrModelSpec) -> Unit
+fun ModelStoreScreen(
+    viewModel: MainViewModel,
+    onBack: () -> Unit
 ) {
-    var expanded by remember { mutableStateOf(false) }
-    var detailSpec by remember { mutableStateOf<AsrModelSpec?>(null) }
+    val statuses by viewModel.modelStatuses.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val progress by viewModel.progressUi.collectAsStateWithLifecycle()
 
-    val selected = statuses.firstOrNull { it.spec.id == selectedId }
-        ?: statuses.firstOrNull { it.spec.bundled }
-        ?: statuses.first()
+    var importTarget by remember { mutableStateOf<AsrModelSpec?>(null) }
+    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        val target = importTarget
+        importTarget = null
+        if (uri != null && target != null) {
+            viewModel.toast("开始导入 ${target.name}…")
+            viewModel.importModel(target, uri)
+        }
+    }
 
-    Column(Modifier.fillMaxWidth()) {
-        // ---- 收起态：当前模型玻璃卡（点击展开/收起）----
-        GlassPanel(onClick = { expanded = !expanded }) {
-            Column(Modifier.padding(horizontal = 16.dp, vertical = 13.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                selected.spec.name,
-                                color = ClaudeTextPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold
-                            )
-                            TierPill(selected.spec.tier)
+    Column(
+        Modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+            .navigationBarsPadding()
+    ) {
+        TopBar(title = "模型引擎库", onBack = onBack)
+
+        LazyColumn(
+            modifier = Modifier.weight(1f),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            // 运行时引擎概览卡
+            item(key = "runtime-banner") {
+                CardBox(containerColor = P.surface, padding = 14.dp) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(11.dp))
+                                .background(P.tintAccent),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            LIcon(Icons.Rounded.Memory, P.accent, 21.dp)
                         }
-                        Text(
-                            pickerStateLine(selected),
-                            color = if (selected.installed) ClaudeSuccess else ClaudeTextTertiary,
-                            fontSize = 11.sp,
-                            modifier = Modifier.padding(top = 3.dp)
-                        )
-                    }
-                    Text(
-                        if (expanded) "▲" else "▼",
-                        color = ClaudeTextTertiary, fontSize = 12.sp,
-                        modifier = Modifier.padding(start = 8.dp)
-                    )
-                }
-                if (selected.downloading) {
-                    LinearProgressIndicator(
-                        progress = { selected.progress },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 9.dp)
-                            .clip(RoundedCornerShape(50)),
-                        color = ClaudeAccent,
-                        trackColor = ClaudeBorder
-                    )
-                    selected.stats?.let { stats ->
-                        val speedStr = if (stats.bytesPerSec > 0) humanSpeed(stats.bytesPerSec) else "—"
-                        val etaStr = if (stats.etaSec > 0) "剩 " + humanDuration(stats.etaSec) else "剩余计算中…"
-                        Text(
-                            "$speedStr · $etaStr · ${stats.mirror.ifBlank { "探测镜像中…" }}",
-                            color = ClaudeTextTertiary, fontSize = 11.sp,
-                            modifier = Modifier.padding(top = 4.dp)
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "sherpa-onnx 2.0.4+ · ORT 1.32",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = P.text
+                            )
+                            Text(
+                                "当前后端：${progress.providerLabel} · ${settings.numThreads} 线程 · 端侧离线",
+                                fontSize = 12.sp,
+                                color = P.text3,
+                                modifier = Modifier.padding(top = 2.dp)
+                            )
+                        }
+                        TagPill(
+                            text = if (settings.useCloudModel) "云端" else "离线",
+                            bg = if (settings.useCloudModel) P.tintInfo else P.tintOk,
+                            fg = if (settings.useCloudModel) P.info else P.ok
                         )
                     }
                 }
             }
-        }
 
-        // ---- 展开态：分组模型面板 ----
-        AnimatedVisibility(visible = expanded, enter = expandVertically(), exit = shrinkVertically()) {
-            GlassPanel(modifier = Modifier.padding(top = 8.dp)) {
-                Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                    val tierOrder = listOf(ModelTier.BUNDLED, ModelTier.LIGHT, ModelTier.MID, ModelTier.HEAVY)
-                    var firstGroup = true
-                    tierOrder.forEach { tier ->
-                        val group = statuses.filter { it.spec.tier == tier }
-                        if (group.isNotEmpty()) {
-                            Text(
-                                tier.label,
-                                color = ClaudeTextTertiary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
-                                letterSpacing = 1.sp,
-                                modifier = Modifier.padding(top = if (firstGroup) 2.dp else 10.dp, bottom = 2.dp)
-                            )
-                            firstGroup = false
-                            group.forEach { st ->
-                                ModelDropItem(
-                                    status = st,
-                                    selected = st.spec.id == selectedId,
-                                    onAction = {
-                                        when {
-                                            st.downloading -> Unit
-                                            st.installed -> onSelect(st.spec)
-                                            st.spec.files.isNotEmpty() -> onDownload(st.spec)
-                                        }
-                                    },
-                                    onLongPress = { detailSpec = st.spec }
+            // 本地离线 / 云端模式切换
+            item(key = "mode-switch") {
+                SegmentedChoice(
+                    options = listOf(false to "本地离线模型", true to "云端 API 引擎"),
+                    selected = settings.useCloudModel,
+                    modifier = Modifier.fillMaxWidth()
+                ) { cloud ->
+                    viewModel.updateSettings { it.copy(useCloudModel = cloud) }
+                }
+            }
+
+            if (settings.useCloudModel) {
+                item(key = "cloud-hint") {
+                    CardBox(containerColor = P.surface, padding = 16.dp) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            LIcon(Icons.Rounded.Cloud, P.info, 22.dp)
+                            Spacer(Modifier.width(10.dp))
+                            Column {
+                                Text("当前已启用云端 API 引擎", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = P.text)
+                                Text(
+                                    "模型：${settings.cloudModelName} · 请在「设置 → 云端 API 引擎」中修改接口地址与密钥。",
+                                    fontSize = 12.sp,
+                                    color = P.text3,
+                                    lineHeight = 18.sp,
+                                    modifier = Modifier.padding(top = 4.dp)
                                 )
                             }
                         }
                     }
+                }
+            } else {
+                items(statuses, key = { it.spec.id }) { st ->
+                    val isSelected = !settings.useCloudModel && settings.selectedModelId == st.spec.id
+                    ModelStoreCard(
+                        status = st,
+                        selected = isSelected,
+                        isFlagship = st.spec.id == ModelManager.COHERE_2_NANO.id,
+                        onSelect = { viewModel.selectModel(st.spec.id) },
+                        onDownload = { viewModel.downloadModel(st.spec) },
+                        onCancelDownload = { viewModel.cancelModelDownload(st.spec.id) },
+                        onImport = {
+                            importTarget = st.spec
+                            importLauncher.launch(arrayOf("application/zip", "application/x-bzip2", "application/octet-stream", "*/*"))
+                        },
+                        onDelete = { viewModel.deleteModel(st.spec) }
+                    )
+                }
+
+                item(key = "footer-tip") {
                     Text(
-                        "长按任意模型查看介绍 · 大小 · 安装成功率",
-                        color = ClaudeTextTertiary, fontSize = 11.sp,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 8.dp, bottom = 2.dp)
+                        "提示：模型均存储在手机本地目录（不占用 APK 体积），支持断点续传；如网络慢可在电脑下好 .tar.bz2 / .zip 后展开卡片选择「导入」。",
+                        fontSize = 12.sp,
+                        color = P.text3,
+                        lineHeight = 18.sp,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
                     )
                 }
             }
         }
     }
-
-    // ---- 长按详情弹窗 ----
-    detailSpec?.let { spec ->
-        val st = statuses.firstOrNull { it.spec.id == spec.id } ?: return@let
-        ModelDetailDialog(
-            status = st,
-            selected = spec.id == selectedId,
-            onDismiss = { detailSpec = null },
-            onDownload = { onDownload(spec); detailSpec = null },
-            onSelect = { onSelect(spec); detailSpec = null },
-            onImport = { onImport(spec); detailSpec = null },
-            onDelete = { onDelete(spec); detailSpec = null }
-        )
-    }
 }
 
-/** 液态玻璃面板：半透明白 + 细边框 + 柔和投影（与 Claude 浅色主题协调的玻璃感）。 */
 @Composable
-private fun GlassPanel(
-    modifier: Modifier = Modifier,
-    onClick: (() -> Unit)? = null,
-    content: @Composable () -> Unit
-) {
-    val shape = RoundedCornerShape(18.dp)
-    var m = modifier
-        .shadow(
-            elevation = 10.dp, shape = shape,
-            ambientColor = Color(0xFF8A6D4A), spotColor = Color(0xFF8A6D4A)
-        )
-        .clip(shape)
-        .background(Color.White.copy(alpha = 0.88f))
-        .border(BorderStroke(1.dp, Color.White.copy(alpha = 0.95f)), shape)
-    if (onClick != null) m = m.clickable(onClick = onClick)
-    Box(m) { content() }
-}
-
-/** 档位小徽标。 */
-@Composable
-private fun TierPill(tier: ModelTier) {
-    val color = when (tier) {
-        ModelTier.BUNDLED -> ClaudeTextSecondary
-        ModelTier.LIGHT -> ClaudeSuccess
-        ModelTier.MID -> ClaudeAccent
-        ModelTier.HEAVY -> ClaudeWarning
-    }
-    ClaudePill(tier.label, color)
-}
-
-/** 收起态的状态行文案。 */
-private fun pickerStateLine(st: ModelStatus): String = when {
-    st.downloading -> "下载中 ${(st.progress * 100).toInt()}% · 约 ${st.spec.approxSizeMb}MB"
-    st.installed -> "已安装 · 约 ${st.spec.approxSizeMb}MB · 成功率 ${st.spec.downloadReliability}%"
-    else -> "未安装 · 约 ${st.spec.approxSizeMb}MB · 成功率 ${st.spec.downloadReliability}%"
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun ModelDropItem(
+private fun ModelStoreCard(
     status: ModelStatus,
     selected: Boolean,
-    onAction: () -> Unit,
-    onLongPress: () -> Unit
-) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(if (selected) ClaudeAccentUltraLight else Color.Transparent)
-            .combinedClickable(onClick = onAction, onLongClick = onLongPress)
-            .padding(horizontal = 10.dp, vertical = 9.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Column(Modifier.weight(1f)) {
-            Text(status.spec.name, color = ClaudeTextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-            Text(
-                when {
-                    status.downloading -> "下载中 ${(status.progress * 100).toInt()}%"
-                    status.installed -> "已安装 · 约 ${status.spec.approxSizeMb}MB"
-                    else -> "未安装 · 约 ${status.spec.approxSizeMb}MB · 成功率 ${status.spec.downloadReliability}%"
-                },
-                color = if (status.installed) ClaudeSuccess else ClaudeTextTertiary,
-                fontSize = 11.sp,
-                modifier = Modifier.padding(top = 2.dp)
-            )
-        }
-        Spacer(Modifier.width(10.dp))
-        when {
-            status.downloading ->
-                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = ClaudeAccent)
-            status.installed && selected ->
-                Text("✓", color = ClaudeAccent, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-            status.installed ->
-                Text("选用", color = ClaudeAccent, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-            status.spec.files.isNotEmpty() ->
-                Text("下载", color = ClaudeAccent, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-        }
-    }
-    if (status.downloading) {
-        LinearProgressIndicator(
-            progress = { status.progress },
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp)
-                .clip(RoundedCornerShape(50)),
-            color = ClaudeAccent,
-            trackColor = ClaudeBorder
-        )
-    }
-}
-
-/** 长按详情弹窗：约 50 字介绍 + 大小 + 安装成功率（源拉取难度评估）。 */
-@Composable
-private fun ModelDetailDialog(
-    status: ModelStatus,
-    selected: Boolean,
-    onDismiss: () -> Unit,
-    onDownload: () -> Unit,
+    isFlagship: Boolean,
     onSelect: () -> Unit,
+    onDownload: () -> Unit,
+    onCancelDownload: () -> Unit,
     onImport: () -> Unit,
     onDelete: () -> Unit
 ) {
     val spec = status.spec
-    Dialog(onDismissRequest = onDismiss) {
-        GlassPanel {
-            Column(Modifier.padding(20.dp)) {
-                // 标题行
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(spec.name, color = ClaudeTextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                    TierPill(spec.tier)
-                }
+    var expanded by remember { mutableStateOf(isFlagship || status.downloading) }
 
-                // 约 50 字完整介绍
-                Text(
-                    spec.longDescription.ifBlank { spec.description },
-                    color = ClaudeTextSecondary, fontSize = 13.sp, lineHeight = 19.sp,
-                    modifier = Modifier.padding(top = 10.dp)
+    val borderCol = when {
+        selected -> P.accent
+        isFlagship -> P.brand.copy(alpha = 0.45f)
+        else -> P.border
+    }
+
+    CardBox(
+        containerColor = P.surface,
+        borderColor = borderCol,
+        padding = 15.dp
+    ) {
+        // 顶行：标题 + 徽标 + 展开按钮
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { expanded = !expanded },
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (isFlagship) {
+                        LIcon(Icons.Rounded.AutoAwesome, P.brand, 16.dp)
+                    }
+                    Text(
+                        text = spec.name,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = P.text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(top = 5.dp)
+                ) {
+                    TierBadge(spec.tier)
+                    Text(
+                        text = "约 ${spec.approxSizeMb} MB",
+                        fontSize = 12.sp,
+                        color = P.text3
+                    )
+                    if (status.installed) {
+                        TagPill(
+                            text = if (selected) "使用中" else "已安装",
+                            bg = if (selected) P.tintAccent else P.tintOk,
+                            fg = if (selected) P.accent else P.ok
+                        )
+                    }
+                }
+            }
+            LIcon(
+                icon = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                tint = P.text3,
+                size = 20.dp
+            )
+        }
+
+        // 简介
+        Text(
+            text = spec.description,
+            fontSize = 13.sp,
+            color = P.text2,
+            lineHeight = 19.sp,
+            modifier = Modifier.padding(top = 8.dp)
+        )
+
+        // 下载进度条（实时速度 / 剩余时间 / 镜像源 + 取消按钮）
+        AnimatedVisibility(
+            visible = status.downloading,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut()
+        ) {
+            Column(Modifier.padding(top = 12.dp)) {
+                ProgressLine(
+                    progress = status.progress,
+                    color = P.accent,
+                    indeterminate = status.progress < 0.02f || status.progress >= 0.99f,
+                    height = 6.dp
                 )
-
-                // 大小 + 状态
-                Text(
-                    "体积：约 ${spec.approxSizeMb}MB · " + when {
-                        status.downloading -> "下载中 ${(status.progress * 100).toInt()}%"
-                        status.installed -> "已安装"
-                        else -> "未安装"
-                    },
-                    color = ClaudeTextTertiary, fontSize = 12.sp,
-                    modifier = Modifier.padding(top = 8.dp)
-                )
-
-                // 安装成功率
-                val r = spec.downloadReliability.coerceIn(0, 100)
-                val rColor = when {
-                    r >= 95 -> ClaudeSuccess
-                    r >= 85 -> ClaudeAccent
-                    else -> ClaudeWarning
-                }
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 12.dp)) {
-                    Text("安装成功率", color = ClaudeTextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                    Spacer(Modifier.weight(1f))
-                    Text("$r%", color = rColor, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                }
-                LinearProgressIndicator(
-                    progress = { r / 100f },
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 6.dp)
-                        .clip(RoundedCornerShape(50)),
-                    color = rColor,
-                    trackColor = ClaudeBorder
-                )
+                        .padding(top = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val stats = status.stats
+                    val infoText = if (stats != null) {
+                        val spd = if (stats.bytesPerSec > 0) humanSpeed(stats.bytesPerSec) else "连接中…"
+                        val eta = if (stats.etaSec > 0) "剩 ${humanDuration(stats.etaSec)}" else ""
+                        listOf("${(status.progress * 100).toInt()}%", spd, eta, stats.mirror)
+                            .filter { it.isNotBlank() }
+                            .joinToString(" · ")
+                    } else {
+                        "准备下载 ${(status.progress * 100).toInt()}%…"
+                    }
+                    Text(
+                        text = infoText,
+                        fontSize = 11.sp,
+                        color = P.text3,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    OutlineButton(
+                        text = "取消",
+                        icon = Icons.Rounded.Close,
+                        color = P.err,
+                        borderColor = P.err.copy(alpha = 0.35f),
+                        onClick = onCancelDownload
+                    )
+                }
+            }
+        }
+
+        // 展开详情：详细介绍 + 镜像可靠性 + 操作区
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut()
+        ) {
+            Column(Modifier.padding(top = 10.dp)) {
+                if (spec.longDescription.isNotBlank()) {
+                    Text(
+                        text = spec.longDescription,
+                        fontSize = 12.sp,
+                        color = P.text3,
+                        lineHeight = 18.sp
+                    )
+                }
                 if (spec.reliabilityNote.isNotBlank()) {
                     Text(
-                        spec.reliabilityNote,
-                        color = ClaudeTextTertiary, fontSize = 11.sp,
+                        text = "通道：${spec.reliabilityNote}",
+                        fontSize = 11.sp,
+                        color = P.text4,
                         modifier = Modifier.padding(top = 5.dp)
                     )
                 }
-                Text(
-                    "成功率 = 从镜像源顺利拉取模型的把握（源可达性/速度/冗余评估），与识别准确率无关。",
-                    color = ClaudeTextTertiary, fontSize = 10.sp, lineHeight = 14.sp,
-                    modifier = Modifier.padding(top = 5.dp)
-                )
+            }
+        }
 
-                // 操作按钮区
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(top = 16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    when {
-                        status.downloading -> Text("下载中…", color = ClaudeAccent, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                        status.installed && selected -> Text("✓ 使用中", color = ClaudeAccent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                        status.installed -> DialogAction("选用", ClaudeAccent, onSelect)
-                        spec.files.isNotEmpty() -> DialogAction("下载", ClaudeAccent, onDownload)
+        // 主操作行
+        if (!status.downloading) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                when {
+                    status.installed && selected -> {
+                        Row(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(P.tintAccent)
+                                .padding(horizontal = 14.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            LIcon(Icons.Rounded.Check, P.accent, 16.dp)
+                            Spacer(Modifier.width(5.dp))
+                            Text("当前生效", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = P.accent)
+                        }
                     }
-                    if (!spec.bundled && !status.downloading) {
-                        DialogAction("导入压缩包", ClaudeTextSecondary, onImport)
+                    status.installed -> {
+                        PrimaryButton(
+                            text = "切换启用",
+                            icon = Icons.Rounded.Check,
+                            onClick = onSelect
+                        )
                     }
-                    if (status.installed && !spec.bundled && !status.downloading) {
-                        DialogAction("删除", ClaudeError.copy(0.85f), onDelete)
+                    spec.files.isNotEmpty() -> {
+                        PrimaryButton(
+                            text = "下载 (${spec.approxSizeMb}MB)",
+                            icon = Icons.Rounded.Download,
+                            accent = isFlagship,
+                            onClick = onDownload
+                        )
                     }
-                    Spacer(Modifier.weight(1f))
-                    DialogAction("关闭", ClaudeTextTertiary, onDismiss)
+                }
+
+                if (!spec.bundled) {
+                    OutlineButton(
+                        text = "导入",
+                        icon = Icons.Rounded.FolderOpen,
+                        onClick = onImport
+                    )
+                }
+
+                Spacer(Modifier.weight(1f))
+
+                if (status.installed && !spec.bundled) {
+                    RoundIcon(
+                        icon = Icons.Rounded.DeleteOutline,
+                        onClick = onDelete,
+                        style = "danger",
+                        size = 36.dp,
+                        iconSize = 18.dp
+                    )
                 }
             }
         }
@@ -375,14 +419,83 @@ private fun ModelDetailDialog(
 }
 
 @Composable
-private fun DialogAction(text: String, color: Color, onClick: () -> Unit) {
-    Text(
-        text,
-        color = color, fontSize = 13.sp, fontWeight = FontWeight.Medium,
-        modifier = Modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(color.copy(alpha = 0.10f))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 6.dp)
-    )
+private fun TierBadge(tier: ModelTier) {
+    val (bg, fg) = when (tier) {
+        ModelTier.BUNDLED -> P.subtle to P.text2
+        ModelTier.LIGHT -> P.tintOk to P.ok
+        ModelTier.MID -> P.tintAccent to P.accent
+        ModelTier.HEAVY -> P.tintWarn to P.warn
+    }
+    TagPill(text = tier.label, bg = bg, fg = fg)
+}
+
+/** 首页底部选项面板中使用的紧凑已安装模型快切条。 */
+@Composable
+fun QuickModelStrip(
+    statuses: List<ModelStatus>,
+    selectedId: String,
+    useCloudModel: Boolean,
+    onSelect: (AsrModelSpec) -> Unit,
+    onOpenStore: () -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        statuses.filter { it.installed || it.spec.id == ModelManager.COHERE_2_NANO.id }.forEach { st ->
+            val active = !useCloudModel && st.spec.id == selectedId
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = if (active) P.tintAccent else P.surface,
+                border = BorderStroke(1.dp, if (active) P.accent else P.border),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable {
+                        if (st.installed) onSelect(st.spec) else onOpenStore()
+                    }
+            ) {
+                Row(
+                    Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            st.spec.name,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = P.text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            if (st.installed) "已就绪 · 约 ${st.spec.approxSizeMb}MB"
+                            else "未安装 · 去模型库一键下载 (${st.spec.approxSizeMb}MB)",
+                            fontSize = 11.sp,
+                            color = if (st.installed) P.text3 else P.accent
+                        )
+                    }
+                    if (active) {
+                        LIcon(Icons.Rounded.Check, P.accent, 19.dp)
+                    } else if (!st.installed) {
+                        TagPill("去下载", P.tintAccent, P.accent)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fun humanSpeed(bytesPerSec: Long): String = when {
+    bytesPerSec >= 1024L * 1024 -> "%.1f MB/s".format(bytesPerSec / 1024.0 / 1024.0)
+    bytesPerSec >= 1024L -> "%.0f KB/s".format(bytesPerSec / 1024.0)
+    else -> "$bytesPerSec B/s"
+}
+
+fun humanDuration(totalSec: Long): String {
+    val h = totalSec / 3600
+    val m = (totalSec % 3600) / 60
+    val s = totalSec % 60
+    return when {
+        h > 0 -> "${h}时${m}分"
+        m > 0 -> "${m}分${s}秒"
+        else -> "${s}秒"
+    }
 }

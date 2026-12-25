@@ -4,18 +4,17 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
 /**
  * App-wide Room (SQLite) database.
  *
- * Schema v1 contains:
- *  - history_records  : saved transcripts (replaces the old JSON file)
- *  - recognition_logs : per-extraction ASR pipeline metadata (traceability)
- *  - error_logs       : every caught exception during pipeline execution
+ * Schema v2:
+ *  - history_records  : 新增 segments_json 列持久化逐句时间轴，通过 MIGRATION_1_2 无损迁移老用户历史
+ *  - recognition_logs : per-extraction ASR pipeline metadata
+ *  - error_logs       : caught exceptions during pipeline execution
  *  - download_logs    : per-attempt model download events
- *
- * NOTE: When adding a new entity, bump [version] and write a migration
- * (or set [fallbackToDestructiveMigration] = true in dev to nuke the DB).
  */
 @Database(
     entities = [
@@ -24,7 +23,7 @@ import androidx.room.RoomDatabase
         ErrorLogEntity::class,
         DownloadLogEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -37,6 +36,12 @@ abstract class AppDatabase : RoomDatabase() {
     companion object {
         private const val DB_NAME = "bilitranscript.db"
 
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE history_records ADD COLUMN segments_json TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         @Volatile
         private var INSTANCE: AppDatabase? = null
 
@@ -47,8 +52,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     DB_NAME
                 )
-                    // Dev: nuke DB on schema mismatch. Replace with real
-                    // migrations once we ship v2+.
+                    .addMigrations(MIGRATION_1_2)
                     .fallbackToDestructiveMigration(false)
                     .build()
                     .also { INSTANCE = it }

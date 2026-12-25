@@ -96,28 +96,33 @@ class VideoOcrExtractor(context: android.content.Context) {
             if (candidates.isEmpty()) return@withContext null
 
             // ---- 阶段 2：逐帧 OCR + 行过滤 ----
-            data class Line(val timeMs: Long, val text: String)
-            val lines = mutableListOf<Line>()
-            candidates.forEachIndexed { idx, cand ->
-                onProgress(
-                    0.45f + 0.5f * idx / candidates.size,
-                    "画面字幕识别 ${idx + 1}/${candidates.size}"
-                )
-                try {
-                    val jpeg = ByteArrayOutputStream().also { out ->
-                        cand.bmp.compress(Bitmap.CompressFormat.JPEG, 85, out)
-                    }.toByteArray()
-                    val ocrLines = ocrClient.recognize(jpeg, apiKey, secretKey)
-                    val text = filterSubtitleLines(ocrLines, cand.bmp.width)
-                    if (text.isNotBlank()) {
-                        lines += Line(cand.timeMs, text)
+            val lines = mutableListOf<Pair<Long, String>>()
+            try {
+                candidates.forEachIndexed { idx, cand ->
+                    onProgress(
+                        0.45f + 0.5f * idx / candidates.size,
+                        "画面字幕识别 ${idx + 1}/${candidates.size}"
+                    )
+                    try {
+                        val jpeg = ByteArrayOutputStream().also { out ->
+                            cand.bmp.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                        }.toByteArray()
+                        val ocrLines = ocrClient.recognize(jpeg, apiKey, secretKey)
+                        val text = filterSubtitleLines(ocrLines, cand.bmp.width)
+                        if (text.isNotBlank()) {
+                            lines += cand.timeMs to text
+                        }
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "帧 ${cand.timeMs}ms OCR 失败（跳过）: ${e.message}")
+                    } finally {
+                        if (!cand.bmp.isRecycled) cand.bmp.recycle()
                     }
-                } catch (e: Exception) {
-                    Log.w(TAG, "帧 ${cand.timeMs}ms OCR 失败（跳过）: ${e.message}")
-                } finally {
-                    cand.bmp.recycle()
+                    delay(OCR_INTERVAL_MS) // 限速，防 QPS 超限
                 }
-                delay(OCR_INTERVAL_MS) // 限速，防 QPS 超限
+            } finally {
+                candidates.forEach { if (!it.bmp.isRecycled) it.bmp.recycle() }
             }
 
             Log.i(TAG, "OCR 完成: ${candidates.size} 帧 → ${lines.size} 帧有字幕")
@@ -131,6 +136,8 @@ class VideoOcrExtractor(context: android.content.Context) {
 
             val text = segments.joinToString("\n") { it.text }
             FrameOcrResult(text, segments, frameCount, candidates.size)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "画面字幕提取失败: ${e.message}", e)
             null
@@ -143,13 +150,6 @@ class VideoOcrExtractor(context: android.content.Context) {
     // 过滤与合并
     // =============================================================================
 
-    /**
-     * 字幕行过滤（对抗水印/表情包/贴纸）：
-     *  1. **水平中央带**：只保留行中心 ∈ [12%W, 88%W] 的行（角落水印/台标被排除）；
-     *  2. **行高一致性**：保留 height ∈ [0.5×中位数, 2.2×中位数] 的行
-     *    （字幕字号高度一致；表情包大字、弹幕小字被剔除）。
-     * 行按纵向位置排序后拼接。
-     */
     private fun filterSubtitleLines(lines: List<BaiduOcrClient.OcrLine>, frameWidth: Int): String {
         if (lines.isEmpty()) return ""
         val central = lines.filter {
@@ -163,7 +163,7 @@ class VideoOcrExtractor(context: android.content.Context) {
     }
 
     /** 相邻帧文本去重合并：完全相同/互相包含的合并为一句，时间轴取首次出现到最后出现。 */
-    private fun mergeLines(lines: List<Pair<Long, String>>): List<TranscriptSegment> {
+    internal fun mergeLines(lines: List<Pair<Long, String>>): List<TranscriptSegment> {
         if (lines.isEmpty()) return emptyList()
         data class Acc(val startMs: Long, var endMs: Long, var text: String)
         val out = mutableListOf<Acc>()
@@ -210,8 +210,6 @@ class VideoOcrExtractor(context: android.content.Context) {
         for (i in a.indices) diff += abs(a[i] - b[i])
         return diff.toFloat() / a.size / 1000f < HASH_DIFF_THRESHOLD
     }
-
-    private val List<Pair<Long, String>>.size get() = this.size
 
     companion object {
         private const val TAG = "VideoOcrExtractor"

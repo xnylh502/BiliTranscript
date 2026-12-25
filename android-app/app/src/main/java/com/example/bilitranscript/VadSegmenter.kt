@@ -100,7 +100,9 @@ class VadSegmenter(private val context: Context) {
                 vad.acceptWaveform(samples.copyOfRange(pos, end))
                 while (!vad.empty()) {
                     val seg = vad.front()
-                    out += VadChunk(seg.start, seg.start + seg.samples.size)
+                    val start = seg.start.coerceIn(0L, samples.size.toLong()).toInt()
+                    val segEnd = (start + seg.samples.size).coerceAtMost(samples.size)
+                    if (segEnd > start) out += VadChunk(start, segEnd)
                     vad.pop()
                 }
                 pos = end
@@ -108,7 +110,9 @@ class VadSegmenter(private val context: Context) {
             vad.flush()
             while (!vad.empty()) {
                 val seg = vad.front()
-                out += VadChunk(seg.start, seg.start + seg.samples.size)
+                val start = seg.start.coerceIn(0L, samples.size.toLong()).toInt()
+                val segEnd = (start + seg.samples.size).coerceAtMost(samples.size)
+                if (segEnd > start) out += VadChunk(start, segEnd)
                 vad.pop()
             }
             return out

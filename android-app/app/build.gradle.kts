@@ -12,8 +12,8 @@ android {
         applicationId = "com.example.bilitranscript"
         minSdk = 24
         targetSdk = 36
-        versionCode = 10
-        versionName = "1.2.5"
+        versionCode = 11
+        versionName = "3.0.0"
     }
 
     buildTypes {
@@ -29,7 +29,7 @@ android {
     buildFeatures {
       compose = true
       aidl = false
-      buildConfig = false
+      buildConfig = true
       shaders = false
     }
 
@@ -37,6 +37,10 @@ android {
       resources {
         excludes += "/META-INF/{AL2.0,LGPL2.1}"
       }
+    }
+
+    testOptions {
+      unitTests.isReturnDefaultValues = true
     }
 }
 
@@ -75,13 +79,15 @@ dependencies {
   // Kotlinx Serialization for JSON parsing
   implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.6.3")
 
-  // Sherpa-ONNX (local speech recognition)
-  // Note: Download the AAR from GitHub releases and place in app/libs/
-  // https://github.com/k2-fsa/sherpa-onnx/releases
+  // Sherpa-ONNX (local speech recognition, ONNX Runtime 1.32 + ARM KleidiAI + Cohere 2 Nano)
   implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar"))))
 
   // Room (local SQLite database for history / logs / downloads)
   implementation(libs.androidx.room.runtime)
   implementation(libs.androidx.room.ktx)
   ksp(libs.androidx.room.compiler)
+
+  // Unit testing
+  testImplementation(libs.junit)
+  testImplementation(libs.kotlinx.coroutines.test)
 }

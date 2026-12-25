@@ -68,8 +68,9 @@ class BaiduOcrClient(private val context: Context) {
 
     private fun doRecognize(jpegBytes: ByteArray, token: String): List<OcrLine> {
         val b64 = android.util.Base64.encodeToString(jpegBytes, android.util.Base64.NO_WRAP)
+        // FormBody.Builder.add() 内部会自动做一次 URL 编码，无需手动 URLEncoder.encode（否则会双重编码损坏图片）
         val body = FormBody.Builder()
-            .add("image", URLEncoder.encode(b64, "UTF-8"))
+            .add("image", b64)
             .build()
         val req = Request.Builder()
             .url("https://aip.baidubce.com/rest/2.0/ocr/v1/general_basic?access_token=$token")

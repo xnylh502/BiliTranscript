@@ -12,7 +12,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
@@ -124,6 +126,8 @@ class ModelManager(private val context: Context) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    private val activeDownloads = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
+
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
@@ -147,7 +151,7 @@ class ModelManager(private val context: Context) {
     })
     val statuses: StateFlow<List<ModelStatus>> = _statuses
 
-    // === 公开 API（接口与旧版一致）===
+    // === 公开 API ===
 
     fun catalog(): List<AsrModelSpec> = CATALOG
 
@@ -163,6 +167,26 @@ class ModelManager(private val context: Context) {
 
     fun modelDir(spec: AsrModelSpec): File = File(modelsRoot(), spec.id)
 
+    /** 取消正在进行的模型下载（保留已下载的 .part* 分段以便下次断点续传）。 */
+    fun cancelDownload(specId: String) {
+        activeDownloads.remove(specId)?.cancel()
+        setDownloading(specId, false, 0f, null)
+    }
+
+    /** 计算模型目录当前占用的磁盘字节数（不含内置模型）。 */
+    fun installedSizeBytes(spec: AsrModelSpec): Long {
+        if (spec.bundled) return 0L
+        val dir = modelDir(spec)
+        if (!dir.isDirectory) return 0L
+        return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+    }
+
+    /** 辅助：获取某 onnx 文件及其可选外部权重 .onnx.data 的总字节数。 */
+    private fun onnxEffectiveSize(file: File): Long {
+        val data = File(file.parentFile, "${file.name}.data")
+        return file.length() + if (data.isFile) data.length() else 0L
+    }
+
     /** 按「文件类型」及「合法文件大小」判断是否真实装好（防止把几 KB 的 LFS/错误网页误认为已装好）。 */
     fun isInstalled(spec: AsrModelSpec): Boolean {
         if (spec.bundled) return true
@@ -175,21 +199,43 @@ class ModelManager(private val context: Context) {
                 val encoder = allFiles.firstOrNull { it.name.contains("encoder") && it.name.endsWith(".onnx") }
                 val decoder = allFiles.firstOrNull { it.name.contains("decoder") && it.name.endsWith(".onnx") }
                 val tokens = allFiles.firstOrNull { it.name.endsWith("tokens.txt") }
-                encoder != null && encoder.length() > 50_000_000L &&
-                        decoder != null && decoder.length() > 50_000_000L &&
+                encoder != null && onnxEffectiveSize(encoder) > 50_000_000L &&
+                        decoder != null && onnxEffectiveSize(decoder) > 50_000_000L &&
+                        tokens != null && tokens.length() > 10_000L
+            }
+            AsrEngine.COHERE -> {
+                val encoder = allFiles.firstOrNull { it.name.contains("encoder") && it.name.endsWith(".onnx") }
+                val decoder = allFiles.firstOrNull { it.name.contains("decoder") && it.name.endsWith(".onnx") }
+                val tokens = allFiles.firstOrNull { it.name.endsWith("tokens.txt") }
+                encoder != null && onnxEffectiveSize(encoder) > 50_000_000L &&
+                        decoder != null && onnxEffectiveSize(decoder) > 20_000_000L &&
+                        tokens != null && tokens.length() > 10_000L
+            }
+            AsrEngine.FIRERED_CTC -> {
+                val model = allFiles.firstOrNull { it.name.endsWith(".onnx") }
+                val tokens = allFiles.firstOrNull { it.name.endsWith("tokens.txt") }
+                model != null && onnxEffectiveSize(model) > 50_000_000L &&
+                        tokens != null && tokens.length() > 10_000L
+            }
+            AsrEngine.FIRERED_AED -> {
+                val encoder = allFiles.firstOrNull { it.name.contains("encoder") && it.name.endsWith(".onnx") }
+                val decoder = allFiles.firstOrNull { it.name.contains("decoder") && it.name.endsWith(".onnx") }
+                val tokens = allFiles.firstOrNull { it.name.endsWith("tokens.txt") }
+                encoder != null && onnxEffectiveSize(encoder) > 50_000_000L &&
+                        decoder != null && onnxEffectiveSize(decoder) > 20_000_000L &&
                         tokens != null && tokens.length() > 10_000L
             }
             AsrEngine.SENSEVOICE -> {
                 val model = allFiles.firstOrNull { it.name.endsWith(".onnx") }
                 val tokens = allFiles.firstOrNull { it.name.endsWith("tokens.txt") }
-                model != null && model.length() > 50_000_000L &&
+                model != null && onnxEffectiveSize(model) > 50_000_000L &&
                         tokens != null && tokens.length() > 10_000L
             }
             AsrEngine.PARAFORMER -> {
                 // model.int8.onnx（或 fp32 model.onnx）+ tokens.txt
                 val model = allFiles.firstOrNull { it.name.endsWith(".onnx") }
                 val tokens = allFiles.firstOrNull { it.name.endsWith("tokens.txt") }
-                model != null && model.length() > 50_000_000L &&
+                model != null && onnxEffectiveSize(model) > 50_000_000L &&
                         tokens != null && tokens.length() > 10_000L
             }
             AsrEngine.QWEN3 -> {
@@ -215,16 +261,19 @@ class ModelManager(private val context: Context) {
 
     fun delete(spec: AsrModelSpec) {
         if (spec.bundled) return
+        cancelDownload(spec.id)
         modelDir(spec).deleteRecursively()
         refresh()
     }
 
     /**
-     * App 内下载模型（国内可能需要代理）。逐文件并行 + 单文件多段并行（带单流降级兜底）。
+     * App 内下载模型。逐文件并行 + 单文件多段并行（带单流降级兜底），支持取消与断点续传。
      * @return 成功 true
      */
     suspend fun download(spec: AsrModelSpec): Boolean = withContext(Dispatchers.IO) {
         if (spec.bundled || spec.files.isEmpty()) return@withContext true
+        val myJob = coroutineContext[kotlinx.coroutines.Job]
+        if (myJob != null) activeDownloads[spec.id] = myJob
         val dir = modelDir(spec).apply { mkdirs() }
         setDownloading(spec.id, true, 0f, DownloadStats())
 
@@ -235,12 +284,9 @@ class ModelManager(private val context: Context) {
         try {
             for (fs in spec.files) {
                 // 1) 探测与解析：按延迟排序镜像 + 探测精确字节数
-                //    （返回的是原始镜像 URL：段下载时由 OkHttp 重新跟随 302，避免签名直链过期）
                 val (resolvedUrls, actualSize) = probeMirrorsAndResolve(fs.urls, fs.sizeBytes)
                 val mirror = resolvedUrls.firstOrNull()?.let { hostOf(it) } ?: ""
                 updateStats(spec.id) { it.copy(totalBytes = total, mirror = mirror) }
-                // 各镜像实际文件大小可能与声明值有出入（如 ModelScope 重打包版本），
-                // 用探测到的真实大小修正总进度，避免进度条卡在 99%。
                 if (actualSize > 0 && actualSize != fs.sizeBytes) {
                     ticker.adjustTotal(actualSize - fs.sizeBytes)
                 }
@@ -289,6 +335,10 @@ class ModelManager(private val context: Context) {
             }
             refresh()
             true
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            Log.i(TAG, "模型下载已取消（保留断点续传分段）: ${spec.id}")
+            refresh()
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "下载失败: ${e.message}", e)
             LogSink.logError(
@@ -304,6 +354,7 @@ class ModelManager(private val context: Context) {
             refresh()
             false
         } finally {
+            activeDownloads.remove(spec.id)
             setDownloading(spec.id, false, 0f, null)
         }
     }
@@ -338,6 +389,10 @@ class ModelManager(private val context: Context) {
             if (!isInstalled(spec)) throw RuntimeException("导入后仍缺少必要文件，请确认压缩包内容与所选模型一致")
             refresh()
             true
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            dir.deleteRecursively()
+            refresh()
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "导入失败: ${e.message}", e)
             dir.deleteRecursively()
@@ -607,6 +662,7 @@ class ModelManager(private val context: Context) {
         for (url in urls) {
             for (attempt in 1..maxRetriesPerChunk) {
                 try {
+                    currentCoroutineContext().ensureActive()
                     downloadChunkOnce(
                         url = url,
                         fs = fs,
@@ -616,6 +672,8 @@ class ModelManager(private val context: Context) {
                         chunkDone = chunkDone
                     )
                     return true
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     lastError = e
                     val backoffMs = (200L * (1L shl (attempt - 1))).coerceAtMost(4_000L)
@@ -631,14 +689,8 @@ class ModelManager(private val context: Context) {
 
     /**
      * 一次段下载：发 Range 请求 → RandomAccessFile seek 到已有偏移 → 写 → 增量更新进度/速度。
-     *
-     * 响应处理：
-     *  - **206**：正常切片，校验 Content-Range 起点与请求一致后写入。
-     *  - **200**：服务器忽略了 Range 头返回全量流。仅当本段是 chunk0 且从零开始时才接受
-     *    （内容本来就是文件头），写满本段长度即断开；其余情况说明该镜像不支持分段，
-     *    抛异常让上层切换镜像，全部镜像都不行则整文件降级到单流下载。
      */
-    private fun downloadChunkOnce(
+    private suspend fun downloadChunkOnce(
         url: String,
         fs: ModelFileSpec,
         dir: File,
@@ -653,21 +705,18 @@ class ModelManager(private val context: Context) {
         val startByte = chunk.start + existing
         val endByte = chunk.start + chunk.length - 1
 
-        // 无条件发 Range 头：即使 chunk0 也要发，否则服务器返回 200 全量流时
-        // 无法区分「应写本段」还是「误写整个文件」（旧 bug：chunk0 不发 Range，
-        // 导致 part0 被写满整个文件、合并出损坏模型）。
         val reqBuilder = Request.Builder()
             .url(url)
-            .header("User-Agent", "Mozilla/5.0 BiliTranscript/2")
+            .header("User-Agent", "Mozilla/5.0 BiliTranscript/3")
             .header("Accept-Encoding", "identity")
             .header("Range", "bytes=$startByte-$endByte")
 
-        client.newCall(reqBuilder.build()).execute().use { resp ->
+        val call = client.newCall(reqBuilder.build())
+        call.execute().use { resp ->
             val fullStreamFromZero: Boolean
             when (resp.code) {
                 206 -> {
                     fullStreamFromZero = false
-                    // 校验切片起点，防止异常 CDN 返回错位数据污染 .part 文件
                     val rangeStart = resp.header("Content-Range")
                         ?.substringAfter("bytes ")
                         ?.substringBefore("-")
@@ -694,8 +743,8 @@ class ModelManager(private val context: Context) {
                     var totalReadForChunk = existing
                     val targetChunkLength = chunk.length
                     while (input.read(buf).also { n = it } != -1) {
+                        currentCoroutineContext().ensureActive()
                         val toWrite = if (fullStreamFromZero) {
-                            // 全量流：只取本段应有的头部字节，写满即停
                             val remainingInChunk = targetChunkLength - totalReadForChunk
                             if (remainingInChunk <= 0) break
                             n.toLong().coerceAtMost(remainingInChunk).toInt()
@@ -738,9 +787,10 @@ class ModelManager(private val context: Context) {
         var lastErr: Exception? = null
         for (url in urls) {
             try {
+                currentCoroutineContext().ensureActive()
                 val req = Request.Builder()
                     .url(url)
-                    .header("User-Agent", "Mozilla/5.0 BiliTranscript/2")
+                    .header("User-Agent", "Mozilla/5.0 BiliTranscript/3")
                     .header("Accept-Encoding", "identity")
                     .build()
 
@@ -754,6 +804,7 @@ class ModelManager(private val context: Context) {
                             val buf = ByteArray(64 * 1024)
                             var n: Int
                             while (input.read(buf).also { n = it } != -1) {
+                                currentCoroutineContext().ensureActive()
                                 out.write(buf, 0, n)
                                 ticker.add(n.toLong())
                                 ticker.maybeTick(force = false) { done, speed, eta ->
@@ -762,7 +813,6 @@ class ModelManager(private val context: Context) {
                             }
                         }
                     }
-                    // 校验完整性：防止运营商劫持/错误页（200 + HTML）被当作模型文件
                     val downloadedSize = tempFile.length()
                     if (!isSizeAcceptable(downloadedSize, fs.sizeBytes)) {
                         tempFile.delete()
@@ -773,6 +823,8 @@ class ModelManager(private val context: Context) {
                         return true
                     }
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 lastErr = e
                 Log.w(TAG, "镜像 ${hostOf(url)} 单流下载失败: ${e.message}")
@@ -991,6 +1043,8 @@ class ModelManager(private val context: Context) {
 
         private const val HF_MIRROR = "https://hf-mirror.com/csukuangfj"
         private const val HF_ORIGIN = "https://huggingface.co/csukuangfj"
+        private const val GH_ASR_RELEASES = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models"
+        private const val GH_PROXY_ASR_RELEASES = "https://gh-proxy.com/$GH_ASR_RELEASES"
 
         /** ModelScope（魔搭）zhaochaoqun 的 sherpa-onnx 官方模型国内镜像仓。 */
         private const val MS_ZHAO = "https://modelscope.cn/models/zhaochaoqun/sherpa-onnx-asr-models/resolve/master"
@@ -1009,21 +1063,71 @@ class ModelManager(private val context: Context) {
             engine = AsrEngine.SENSEVOICE,
             bundled = true,
             approxSizeMb = 230,
-            description = "已内置，免下载。快，中/英/日/韩/粤，干净人声很好；有背景音乐时较弱。",
+            description = "已内置，免下载。极快，中/英/日/韩/粤，干净人声表现佳；有强 BGM 时较弱。",
             tier = ModelTier.BUNDLED,
             longDescription = "SenseVoice Small（2024），内置免下载、开箱即用。识别速度极快，适合干净人声的日常视频；遇背景音乐/远场时精度下降，作为所有模型的安全保底。",
             downloadReliability = 100,
             reliabilityNote = "APK 内置，免下载、即装即有"
         )
 
+        /** 旗舰首选：Cohere Transcribe 2.0 Nano (450M int8, 2026-12)，中档体积、开源新 SOTA，支持 Clean 去口水词模式与自动语种。 */
+        val COHERE_2_NANO = AsrModelSpec(
+            id = "cohere-transcribe-2-nano",
+            name = "Cohere Transcribe 2 Nano（旗舰·推荐）",
+            engine = AsrEngine.COHERE,
+            bundled = false,
+            approxSizeMb = 492,
+            description = "2026-12 新一代 450M 端侧 SOTA：14 语种 + 自动语种 + 原生去口水词精简文案。",
+            tier = ModelTier.MID,
+            longDescription = "Cohere Labs 2026 年 12 月开源的 450M 端侧旗舰模型（Apache-2.0）：仅 1/4 参数即超越前代 2B 模型，支持中/英/日/韩等 14 国语言与自动语种检测，独家支持 Clean 口语精简模式，非常适合视频文案提取。",
+            downloadReliability = 95,
+            reliabilityNote = "GitHub 国内加速代理 + 官方直链双源互备（整包 492MB，下载后自动解压）",
+            extractTarBz2 = true,
+            files = listOf(
+                ModelFileSpec(
+                    "sherpa-onnx-cohere-transcribe-2.0-nano-int8.tar.bz2",
+                    listOf(
+                        "$GH_PROXY_ASR_RELEASES/sherpa-onnx-cohere-transcribe-2.0-nano-int8.tar.bz2",
+                        "$GH_ASR_RELEASES/sherpa-onnx-cohere-transcribe-2.0-nano-int8.tar.bz2"
+                    ),
+                    515_904_224L
+                )
+            )
+        )
+
+        /** 中档方言强项：FireRedASR2 CTC (int8, 2026-02)，小红书开源工业级中文+20方言+歌声识别。 */
+        val FIRERED_ASR2_CTC = AsrModelSpec(
+            id = "firered-asr2-ctc",
+            name = "FireRedASR2 CTC（中文方言·歌声）",
+            engine = AsrEngine.FIRERED_CTC,
+            bundled = false,
+            approxSizeMb = 496,
+            description = "小红书开源工业级中文 ASR：普通话 + 20+ 方言口音 + 歌声/BGM 鲁棒，非自回归极快。",
+            tier = ModelTier.MID,
+            longDescription = "FireRedASR2 CTC（2026-02 int8），针对普通话、粤语/川渝/吴语/闽南等 20+ 中国方言与中英混说、唱歌片段专项优化；非自回归架构推理极快，非常适合 B 站与短视频嘈杂场景。",
+            downloadReliability = 94,
+            reliabilityNote = "GitHub 国内加速代理 + 官方直链双源互备（整包 496MB，下载后自动解压）",
+            extractTarBz2 = true,
+            files = listOf(
+                ModelFileSpec(
+                    "sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25.tar.bz2",
+                    listOf(
+                        "$GH_PROXY_ASR_RELEASES/sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25.tar.bz2",
+                        "$GH_ASR_RELEASES/sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25.tar.bz2"
+                    ),
+                    520_516_278L
+                )
+            )
+        )
+
         /** 轻档：Fun-ASR-Nano（SenseVoice 架构新一代），双 ModelScope 源。 */
         val FUNASR_NANO = AsrModelSpec(
             id = "funasr-nano",
-            name = "Fun-ASR-Nano（轻档·推荐）",
+            name = "Fun-ASR-Nano（轻档·极速）",
             engine = AsrEngine.SENSEVOICE,
             bundled = false,
             approxSizeMb = 252,
-            description = "阿里 2025 新模型。远场/高噪/口音大幅增强，速度依旧极快。",
+            description = "阿里轻量化强模型。远场/高噪/口音大幅增强，体积仅 252MB，速度极快。",
             tier = ModelTier.LIGHT,
             longDescription = "阿里 Fun-ASR-Nano（2025-12），SenseVoice 架构新一代：针对远场、高噪、背景音乐深度优化，支持 7 大方言与 26 种地方口音，中英混说更稳，速度极快。",
             downloadReliability = 98,
@@ -1051,7 +1155,7 @@ class ModelManager(private val context: Context) {
         /** 中档：Paraformer-large 三语（中英粤），ModelScope 整包 + 自动解压。 */
         val PARAFORMER_TRI = AsrModelSpec(
             id = "paraformer-trilingual",
-            name = "Paraformer 三语（中档）",
+            name = "Paraformer 三语（中/英/粤）",
             engine = AsrEngine.PARAFORMER,
             bundled = false,
             approxSizeMb = 1010,
@@ -1070,16 +1174,16 @@ class ModelManager(private val context: Context) {
             )
         )
 
-        /** 重档：Qwen3-ASR 0.6B（LLM 听写，当前精度天花板），单文件多段下载。 */
+        /** 重档：Qwen3-ASR 0.6B（LLM 听写），单文件多段下载。 */
         val QWEN3_0_6B = AsrModelSpec(
             id = "qwen3-asr-0.6b",
-            name = "Qwen3-ASR 0.6B（重档·最准）",
+            name = "Qwen3-ASR 0.6B（重档·LLM）",
             engine = AsrEngine.QWEN3,
             bundled = false,
             approxSizeMb = 941,
-            description = "通义 2026 LLM 听写模型，52 语言+22 方言，精度天花板。",
+            description = "通义 2026 LLM 听写模型，52 语言+22 方言，上下文理解极强。",
             tier = ModelTier.HEAVY,
-            longDescription = "通义 Qwen3-ASR 0.6B（2026-03），基于大语言模型的听写模型：支持 52 种语言与 22 种中国方言，上下文理解强、噪声鲁棒，当前精度天花板；速度较慢、占用最高。",
+            longDescription = "通义 Qwen3-ASR 0.6B（2026-03），基于大语言模型的听写模型：支持 52 种语言与 22 种中国方言，上下文理解强、噪声鲁棒；速度较慢、占用最高。",
             downloadReliability = 90,
             reliabilityNote = "ModelScope 单文件镜像 + HF 备用，分段断点续传",
             files = listOf(
@@ -1140,6 +1244,13 @@ class ModelManager(private val context: Context) {
             )
         )
 
-        val CATALOG = listOf(BUNDLED_SENSEVOICE, FUNASR_NANO, PARAFORMER_TRI, QWEN3_0_6B)
+        val CATALOG = listOf(
+            COHERE_2_NANO,
+            BUNDLED_SENSEVOICE,
+            FUNASR_NANO,
+            FIRERED_ASR2_CTC,
+            PARAFORMER_TRI,
+            QWEN3_0_6B
+        )
     }
 }

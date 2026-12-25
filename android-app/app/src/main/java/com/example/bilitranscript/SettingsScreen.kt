@@ -1,24 +1,44 @@
 package com.example.bilitranscript
 
-import android.net.Uri
-import android.widget.Toast
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.BubbleChart
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.CleaningServices
+import androidx.compose.material.icons.rounded.Cloud
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Subtitles
+import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
@@ -36,44 +56,34 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.bilitranscript.theme.P
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import com.example.bilitranscript.theme.ClaudeAccent
-import com.example.bilitranscript.theme.ClaudeBorder
-import com.example.bilitranscript.theme.ClaudeInputBorder
-import com.example.bilitranscript.theme.ClaudeInputFocusBorder
-import com.example.bilitranscript.theme.ClaudeSurface
-import com.example.bilitranscript.theme.ClaudeSurfaceHover
-import com.example.bilitranscript.theme.ClaudeTextPrimary
-import com.example.bilitranscript.theme.ClaudeTextSecondary
-import com.example.bilitranscript.theme.ClaudeTextTertiary
 
 /**
- * 设置页。重组性能设计：
- * 每个 Section 是**独立 composable 且只收原始类型参数 + viewModel 引用**，
- * 拨某个开关时 Compose 靠参数稳定性自动 skip 未变化的区块——
- * 不再出现「拨一行开关整页重组（含文本框/玻璃卡）」的卡顿。
- * 文本输入与滑杆均为「本地暂存 + 提交时落库」，打字/拖动过程不触发设置回写。
+ * 设置页（v3：参考 Codex / Antigravity / link-downloader 分组卡片布局）。
+ * 支持三态外观切换（浅色/深色/OLED）、推理引擎后端、Cohere Clean 口语精简、云端 API 与应用内更新检查。
  */
 @Composable
 fun SettingsScreen(
     viewModel: MainViewModel,
-    onLaunchFloatingBall: () -> Unit = {}
+    onBack: () -> Unit,
+    onOpenModels: () -> Unit,
+    onLaunchFloatingBall: () -> Unit
 ) {
     val s by viewModel.settings.collectAsStateWithLifecycle()
-    val modelStatuses by viewModel.modelStatuses.collectAsStateWithLifecycle()
+    val progress by viewModel.progressUi.collectAsStateWithLifecycle()
+    val updateUi by viewModel.updateUi.collectAsStateWithLifecycle()
     val appContext = LocalContext.current.applicationContext
 
-    // 模型就绪检查放 IO（assets 遍历是文件 IO，主线程跑会卡设置页打开）
     val separationReady by produceState(initialValue = false) {
         value = withContext(Dispatchers.IO) {
             runCatching { AppGraph.separator(appContext).isAvailable() }.getOrDefault(false)
@@ -88,251 +98,299 @@ fun SettingsScreen(
     Column(
         Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp)
-            .padding(top = 16.dp, bottom = 28.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+            .statusBarsPadding()
+            .navigationBarsPadding()
     ) {
-        // 页面标题
-        Text("设置", fontSize = 26.sp, fontWeight = FontWeight.Bold, color = ClaudeTextPrimary)
+        TopBar(title = "设置", onBack = onBack)
 
-        ModelStoreSection(
-            viewModel = viewModel,
-            useCloudModel = s.useCloudModel,
-            statuses = modelStatuses,
-            selectedModelId = s.selectedModelId,
-            cloudApiUrl = s.cloudApiUrl,
-            cloudApiKey = s.cloudApiKey,
-            cloudModelName = s.cloudModelName
-        )
-
-        AccuracySection(
-            viewModel = viewModel,
-            subtitleFirst = s.subtitleFirst,
-            vocalSeparation = s.vocalSeparation,
-            separationReady = separationReady,
-            vadSegment = s.vadSegment,
-            vadReady = vadReady,
-            language = s.language
-        )
-
-        PerformanceSection(
-            viewModel = viewModel,
-            numThreads = s.numThreads,
-            useNnapi = s.useNnapi,
-            lowBitrateAudio = s.lowBitrateAudio
-        )
-
-        GeneralSection(
-            viewModel = viewModel,
-            autoCopy = s.autoCopy,
-            saveHistory = s.saveHistory,
-            sessdata = s.sessdata,
-            onLaunchFloatingBall = onLaunchFloatingBall
-        )
-
-        Text(
-            "文案绫波 · 本地离线识别 · v2",
-            color = ClaudeTextTertiary,
-            fontSize = 12.sp,
-            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-        )
-    }
-}
-
-// =============================================================================
-// 模型管理库（本地/云端 Tab + 模型下拉栏 / 云配置）
-// =============================================================================
-
-@Composable
-private fun ModelStoreSection(
-    viewModel: MainViewModel,
-    useCloudModel: Boolean,
-    statuses: List<ModelStatus>,
-    selectedModelId: String,
-    cloudApiUrl: String,
-    cloudApiKey: String,
-    cloudModelName: String
-) {
-    val context = LocalContext.current
-    var importTarget by remember { mutableStateOf<AsrModelSpec?>(null) }
-    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-        val target = importTarget
-        importTarget = null
-        if (uri != null && target != null) {
-            Toast.makeText(context, "开始导入 ${target.name}…", Toast.LENGTH_SHORT).show()
-            viewModel.importModel(target, uri)
-        }
-    }
-
-    SettingsSection("模型管理库") {
-        // 本地/云端 Tab 切换
-        Row(
+        Column(
             Modifier
-                .fillMaxWidth()
-                .padding(bottom = 12.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(ClaudeSurfaceHover)
-                .padding(4.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp)
+                .padding(top = 4.dp, bottom = 32.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
-            Box(
-                Modifier
-                    .weight(1f)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(if (!useCloudModel) ClaudeSurface else Color.Transparent)
-                    .clickable { viewModel.updateSettings { it.copy(useCloudModel = false) } }
-                    .padding(vertical = 8.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    "本地离线模型",
-                    color = if (!useCloudModel) ClaudeTextPrimary else ClaudeTextTertiary,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium
-                )
+            // 1. 外观与主题
+            SettingsGroup(title = "外观") {
+                SettingsRow(
+                    icon = Icons.Rounded.Palette,
+                    title = "主题模式",
+                    subtitle = "支持浅色暖白、深色炭灰与 OLED 纯黑省电模式",
+                    divider = false
+                ) {
+                    SegmentedChoice(
+                        options = ThemeMode.entries.map { it to it.label.replace("跟随", "自动").replace(" OLED", "") },
+                        selected = s.resolvedThemeMode
+                    ) { mode ->
+                        viewModel.updateSettings { it.copy(themeMode = mode.code) }
+                    }
+                }
             }
-            Box(
-                Modifier
-                    .weight(1f)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(if (useCloudModel) ClaudeSurface else Color.Transparent)
-                    .clickable { viewModel.updateSettings { it.copy(useCloudModel = true) } }
-                    .padding(vertical = 8.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    "云端 API 引擎",
-                    color = if (useCloudModel) ClaudeTextPrimary else ClaudeTextTertiary,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium
-                )
+
+            // 2. 识别模型与推理引擎
+            SettingsGroup(title = "模型与推理引擎") {
+                SettingsRow(
+                    icon = Icons.Rounded.AutoAwesome,
+                    title = "模型引擎库",
+                    subtitle = "当前：${progress.engineName}（含 Cohere 2 Nano / FireRedASR2 / Qwen3）",
+                    onClick = onOpenModels
+                ) {
+                    LIcon(Icons.Rounded.ChevronRight, P.text3, 20.dp)
+                }
+
+                SettingsRow(
+                    icon = Icons.Rounded.Memory,
+                    title = "推理加速后端",
+                    subtitle = s.resolvedProvider.hint
+                ) {
+                    SegmentedChoice(
+                        options = listOf(
+                            InferenceProvider.CPU to "KleidiAI",
+                            InferenceProvider.XNNPACK to "XNNPACK",
+                            InferenceProvider.NNAPI to "NNAPI"
+                        ),
+                        selected = s.resolvedProvider
+                    ) { p ->
+                        viewModel.updateSettings { it.copy(inferenceProvider = p.code) }
+                    }
+                }
+
+                SettingsRow(
+                    icon = Icons.Rounded.Tune,
+                    title = "Cohere 2 Nano 精简文案 (Clean)",
+                    subtitle = if (s.cohereCleanMode) "开：自动去除「呃/嗯/那个」等口水词与重复停顿，适合出稿"
+                    else "关：Verbatim 原声逐字保留，忠实记录所有语气词"
+                ) {
+                    AgentSwitch(checked = s.cohereCleanMode) { v ->
+                        viewModel.updateSettings { it.copy(cohereCleanMode = v) }
+                    }
+                }
+
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                    ThreadsSlider(numThreads = s.numThreads) { v ->
+                        viewModel.updateSettings { it.copy(numThreads = v) }
+                    }
+                }
             }
-        }
 
-        if (!useCloudModel) {
-            // 本地离线模型：液态玻璃下拉选择栏（轻/中/重档分组，长按看详情）
-            LiquidGlassModelPicker(
-                statuses = statuses,
-                selectedId = selectedModelId,
-                onSelect = { viewModel.selectModel(it.id) },
-                onDownload = { viewModel.downloadModel(it) },
-                onImport = { spec ->
-                    importTarget = spec
-                    importLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
-                },
-                onDelete = { viewModel.deleteModel(it) }
-            )
-            ClaudeHintText("模型存在手机存储、不在 APK 里，可随时删/换。下不动时：电脑/浏览器下好模型压缩包（.zip / .tar.bz2）→ 长按模型 →「导入压缩包」。")
-        } else {
-            // 云端 API 配置面板（本地暂存 + 提交时落库，打字不卡）
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("云端 API 配置 (标准 OpenAI 兼容)", color = ClaudeTextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-
-                Text("API URL 地址", color = ClaudeTextSecondary, fontSize = 12.sp)
-                SettingsTextField(cloudApiUrl, "https://api.openai.com/v1/audio/transcriptions") { v ->
-                    viewModel.updateSettings { it.copy(cloudApiUrl = v) }
+            // 3. 提取与准确率
+            SettingsGroup(title = "提取与准确率") {
+                SettingsRow(
+                    icon = Icons.Rounded.Subtitles,
+                    title = "优先提取官方/AI 字幕",
+                    subtitle = "B站视频自带字幕时直接秒出，无需下载音频与识别"
+                ) {
+                    AgentSwitch(checked = s.subtitleFirst) { v ->
+                        viewModel.updateSettings { it.copy(subtitleFirst = v) }
+                    }
                 }
 
-                Text("API Key 密钥", color = ClaudeTextSecondary, fontSize = 12.sp)
-                SettingsTextField(cloudApiKey, "sk-...") { v ->
-                    viewModel.updateSettings { it.copy(cloudApiKey = v) }
+                SettingsRow(
+                    icon = Icons.Rounded.GraphicEq,
+                    title = "VAD 智能切句（跳过纯 BGM）",
+                    subtitle = if (vadReady) "识别前切掉纯音乐与静音，防止大模型编歌词，同时产出逐句时间轴"
+                    else "未检测到内置 VAD 模型"
+                ) {
+                    AgentSwitch(checked = s.vadSegment) { v ->
+                        if (v && !vadReady) viewModel.toast("未检测到 VAD 模型，请检查安装包")
+                        else viewModel.updateSettings { it.copy(vadSegment = v) }
+                    }
                 }
 
-                Text("ASR 模型名称", color = ClaudeTextSecondary, fontSize = 12.sp)
-                SettingsTextField(cloudModelName, "whisper-1") { v ->
-                    viewModel.updateSettings { it.copy(cloudModelName = v) }
+                SettingsRow(
+                    icon = Icons.Rounded.CleaningServices,
+                    title = "GT-CRN 人声分离（去背景音乐）",
+                    subtitle = if (separationReady) "识别前剥离背景音乐与底噪，强 BGM 视频推荐开启"
+                    else "未检测到人声分离模型"
+                ) {
+                    AgentSwitch(checked = s.vocalSeparation) { v ->
+                        if (v && !separationReady) viewModel.toast("未检测到人声分离模型")
+                        else viewModel.updateSettings { it.copy(vocalSeparation = v) }
+                    }
                 }
 
-                ClaudeHintText("云端模式下，APP 下载完成视频音频后将自动转换格式并上传至云端接口进行高精度听写。")
+                SettingsRow(
+                    icon = Icons.Rounded.Speed,
+                    title = "下载最低码率音频流",
+                    subtitle = "离线识别仅需 16kHz，省流量且解码更快、精度无损"
+                ) {
+                    AgentSwitch(checked = s.lowBitrateAudio) { v ->
+                        viewModel.updateSettings { it.copy(lowBitrateAudio = v) }
+                    }
+                }
+
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        LIcon(Icons.Rounded.Language, P.text2, 20.dp)
+                        Spacer(Modifier.width(12.dp))
+                        Text("识别语种", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = P.text)
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    LanguageGrid(current = s.language) { code ->
+                        viewModel.updateSettings { it.copy(language = code) }
+                    }
+                }
+            }
+
+            // 4. 云端 API 引擎（可选）
+            SettingsGroup(title = "云端 API 引擎（可选）") {
+                SettingsRow(
+                    icon = Icons.Rounded.Cloud,
+                    title = "启用 OpenAI 兼容云端 ASR",
+                    subtitle = "开启后跳过本地推理，上传 16kHz WAV 至自定义接口",
+                    divider = s.useCloudModel
+                ) {
+                    AgentSwitch(checked = s.useCloudModel) { v ->
+                        viewModel.updateSettings { it.copy(useCloudModel = v) }
+                    }
+                }
+
+                if (s.useCloudModel) {
+                    Column(
+                        Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        SettingsInputRow("API URL 地址", s.cloudApiUrl, "https://api.openai.com/v1/audio/transcriptions") { v ->
+                            viewModel.updateSettings { it.copy(cloudApiUrl = v) }
+                        }
+                        SettingsInputRow("API Key", s.cloudApiKey, "sk-...", secret = true) { v ->
+                            viewModel.updateSettings { it.copy(cloudApiKey = v) }
+                        }
+                        SettingsInputRow("模型名称", s.cloudModelName, "whisper-1 / gpt-4o-transcribe") { v ->
+                            viewModel.updateSettings { it.copy(cloudModelName = v) }
+                        }
+                    }
+                }
+            }
+
+            // 5. 通用与工具
+            SettingsGroup(title = "通用与工具") {
+                SettingsRow(
+                    icon = Icons.Rounded.ContentCopy,
+                    title = "提取完成自动复制",
+                    subtitle = "识别结束后自动把文案写入剪贴板"
+                ) {
+                    AgentSwitch(checked = s.autoCopy) { v ->
+                        viewModel.updateSettings { it.copy(autoCopy = v) }
+                    }
+                }
+
+                SettingsRow(
+                    icon = Icons.Rounded.History,
+                    title = "自动保存历史与时间轴",
+                    subtitle = "历史记录支持搜索、收藏与随时重提"
+                ) {
+                    AgentSwitch(checked = s.saveHistory) { v ->
+                        viewModel.updateSettings { it.copy(saveHistory = v) }
+                    }
+                }
+
+                SettingsRow(
+                    icon = Icons.Rounded.BubbleChart,
+                    title = "启动桌面悬浮球",
+                    subtitle = "在 B站 / 抖音内随时呼出后台提取",
+                    onClick = onLaunchFloatingBall
+                ) {
+                    LIcon(Icons.Rounded.ChevronRight, P.text3, 20.dp)
+                }
+
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        LIcon(Icons.Rounded.Key, P.text2, 20.dp)
+                        Spacer(Modifier.width(12.dp))
+                        Text("B站 Cookie（SESSDATA，选填）", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = P.text)
+                    }
+                    Text(
+                        "用于抓取需要登录才能读取的 B站 官方/AI 字幕，留空则匿名请求",
+                        fontSize = 12.sp,
+                        color = P.text3,
+                        modifier = Modifier.padding(top = 3.dp, bottom = 8.dp)
+                    )
+                    SettingsInputRow("", s.sessdata, "粘贴 SESSDATA…", secret = true) { v ->
+                        viewModel.updateSettings { it.copy(sessdata = v) }
+                    }
+                }
+
+                Box(Modifier.padding(start = 50.dp).fillMaxWidth().height(1.dp).background(P.border))
+
+                SettingsRow(
+                    icon = Icons.Rounded.CleaningServices,
+                    title = "清理临时音视频缓存",
+                    subtitle = "仅清理临时缓存文件，不会删除已下载的离线模型",
+                    divider = false,
+                    onClick = {
+                        val freed = TranscriptionPipeline.sweepCache(appContext)
+                        val msg = if (freed > 0) "已清理 %.1f MB 缓存".format(freed / 1024.0 / 1024.0) else "缓存已是干净状态"
+                        viewModel.toast(msg)
+                    }
+                ) {
+                    TagPill("清理", P.subtle, P.text2)
+                }
+            }
+
+            // 6. 应用更新与关于
+            SettingsGroup(title = "更新与关于") {
+                SettingsRow(
+                    icon = Icons.Rounded.SystemUpdate,
+                    title = "启动时静默检查更新",
+                    subtitle = "仅在 GitHub 发现新版本时于首页顶部轻提示，不弹窗打扰"
+                ) {
+                    AgentSwitch(checked = s.checkUpdateOnLaunch) { v ->
+                        viewModel.updateSettings { it.copy(checkUpdateOnLaunch = v) }
+                    }
+                }
+
+                SettingsRow(
+                    icon = Icons.Rounded.AutoAwesome,
+                    title = "检查新版本",
+                    subtitle = when {
+                        updateUi.checking -> "正在连接 GitHub Releases…"
+                        updateUi.release != null -> "发现新版本 v${updateUi.release!!.version}，点击更新"
+                        else -> "当前版本 v${BuildConfig.VERSION_NAME} · sherpa-onnx 2.0.4+ (ORT 1.32)"
+                    },
+                    subtitleColor = if (updateUi.release != null) P.accent else null,
+                    divider = false,
+                    onClick = {
+                        if (updateUi.release != null) viewModel.openUpdateDialog()
+                        else viewModel.checkForUpdates(manual = true)
+                    }
+                ) {
+                    TagPill(
+                        text = if (updateUi.release != null) "有新版" else "检查",
+                        bg = if (updateUi.release != null) P.tintAccent else P.subtle,
+                        fg = if (updateUi.release != null) P.accent else P.text2
+                    )
+                }
             }
         }
     }
 }
 
-// =============================================================================
-// 准确率
-// =============================================================================
-
 @Composable
-private fun AccuracySection(
-    viewModel: MainViewModel,
-    subtitleFirst: Boolean,
-    vocalSeparation: Boolean,
-    separationReady: Boolean,
-    vadSegment: Boolean,
-    vadReady: Boolean,
-    language: String
-) {
-    val context = LocalContext.current
-    SettingsSection("准确率") {
-        SwitchRow("优先用现成字幕（非语音识别）", "关：始终语音识别他说的话。开：有自带字幕时直接拿来用", subtitleFirst) { v ->
-            viewModel.updateSettings { it.copy(subtitleFirst = v) }
-        }
-        ClaudeDivider()
-        SwitchRow(
-            "人声分离（去背景音乐）",
-            if (separationReady) "已就绪：识别前用 GT-CRN 剥离背景噪声/BGM，提升带音乐视频准确率"
-            else "未检测到人声分离模型",
-            vocalSeparation
-        ) { v ->
-            if (v && !separationReady) {
-                Toast.makeText(context, "未检测到人声分离模型，请重新安装 App", Toast.LENGTH_LONG).show()
-            } else {
-                viewModel.updateSettings { it.copy(vocalSeparation = v) }
-            }
-        }
-        ClaudeDivider()
-        SwitchRow(
-            "VAD 智能切句（跳过纯音乐段）",
-            if (vadReady) "识别前按语音活动切段：纯 BGM/静音段不再产生幻觉歌词，逐句带时间轴可导出 SRT"
-            else "未检测到 VAD 模型",
-            vadSegment
-        ) { v ->
-            if (v && !vadReady) {
-                Toast.makeText(context, "未检测到 VAD 模型，请重新安装 App", Toast.LENGTH_LONG).show()
-            } else {
-                viewModel.updateSettings { it.copy(vadSegment = v) }
-            }
-        }
-        ClaudeDivider()
-        Text("识别语言", color = ClaudeTextSecondary, fontSize = 14.sp, modifier = Modifier.padding(top = 4.dp, bottom = 6.dp))
-        LanguageChips(language) { code -> viewModel.updateSettings { it.copy(language = code) } }
-    }
-}
-
-// =============================================================================
-// 性能
-// =============================================================================
-
-@Composable
-private fun PerformanceSection(
-    viewModel: MainViewModel,
-    numThreads: Int,
-    useNnapi: Boolean,
-    lowBitrateAudio: Boolean
-) {
-    SettingsSection("性能") {
-        // 滑杆本地暂存，拖动结束才提交（拖动中提交会连续触发 239MB 引擎重载）
-        ThreadsSlider(numThreads) { v ->
-            viewModel.updateSettings { it.copy(numThreads = v) }
-        }
-        ClaudeDivider()
-        SwitchRow("NNAPI 硬件加速", "部分机型更快，个别机型反而更慢", useNnapi) { v ->
-            viewModel.updateSettings { it.copy(useNnapi = v) }
-        }
-        ClaudeDivider()
-        SwitchRow("下载最低码率音频", "更快、更省流量，识别精度无损", lowBitrateAudio) { v ->
-            viewModel.updateSettings { it.copy(lowBitrateAudio = v) }
-        }
-    }
+fun AgentSwitch(checked: Boolean, onChange: (Boolean) -> Unit) {
+    Switch(
+        checked = checked,
+        onCheckedChange = onChange,
+        colors = SwitchDefaults.colors(
+            checkedThumbColor = P.onAccent,
+            checkedTrackColor = P.accent,
+            uncheckedThumbColor = P.text3,
+            uncheckedTrackColor = P.subtle,
+            uncheckedBorderColor = P.borderStrong
+        )
+    )
 }
 
 @Composable
 private fun ThreadsSlider(numThreads: Int, onCommit: (Int) -> Unit) {
     var local by remember(numThreads) { mutableStateOf(numThreads.toFloat()) }
     Column {
-        Text("识别线程数：${local.toInt()}", color = ClaudeTextSecondary, fontSize = 14.sp)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("CPU 推理线程数", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = P.text)
+            Spacer(Modifier.weight(1f))
+            TagPill("${local.toInt()} 核", P.tintAccent, P.accent)
+        }
         Slider(
             value = local,
             onValueChange = { local = it },
@@ -340,186 +398,94 @@ private fun ThreadsSlider(numThreads: Int, onCommit: (Int) -> Unit) {
             valueRange = 1f..8f,
             steps = 6,
             colors = SliderDefaults.colors(
-                thumbColor = ClaudeAccent,
-                activeTrackColor = ClaudeAccent,
-                inactiveTrackColor = ClaudeBorder
+                thumbColor = P.accent,
+                activeTrackColor = P.accent,
+                inactiveTrackColor = P.track
             )
         )
     }
 }
 
-// =============================================================================
-// 通用
-// =============================================================================
-
 @Composable
-private fun GeneralSection(
-    viewModel: MainViewModel,
-    autoCopy: Boolean,
-    saveHistory: Boolean,
-    sessdata: String,
-    onLaunchFloatingBall: () -> Unit
-) {
-    val context = LocalContext.current
-    SettingsSection("通用") {
-        SwitchRow("识别完成自动复制", "完成后自动复制到剪贴板", autoCopy) { v ->
-            viewModel.updateSettings { it.copy(autoCopy = v) }
-        }
-        ClaudeDivider()
-        SwitchRow("自动保存历史", "每次提取自动入库", saveHistory) { v ->
-            viewModel.updateSettings { it.copy(saveHistory = v) }
-        }
-        ClaudeDivider()
-        Text("B站 Cookie（SESSDATA，选填）", color = ClaudeTextSecondary, fontSize = 14.sp, modifier = Modifier.padding(top = 4.dp, bottom = 6.dp))
-        ClaudeHintText("用于获取需要登录的字幕，留空则不使用")
-        SettingsTextField(sessdata, "粘贴 SESSDATA…") { v ->
-            viewModel.updateSettings { it.copy(sessdata = v) }
-        }
-        ClaudeDivider()
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            ClaudeOutlineButton("✦ 悬浮球", Modifier.weight(1f), tint = ClaudeAccent, onClick = onLaunchFloatingBall)
-            ClaudeOutlineButton("🧹 清缓存", Modifier.weight(1f), tint = ClaudeAccent, onClick = {
-                TranscriptionPipeline.sweepCache(context)
-                Toast.makeText(context, "缓存已清理", Toast.LENGTH_SHORT).show()
-            })
-        }
-    }
-}
-
-// =============================================================================
-// 共享小组件
-// =============================================================================
-
-@Composable
-private fun SettingsSection(title: String, content: @Composable ColumnScope.() -> Unit) {
+fun LanguageGrid(current: String, onSelect: (String) -> Unit) {
+    val all = RecognizeLanguage.entries
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        SectionLabel(title)
-        ClaudeCard {
-            Column(Modifier.padding(16.dp), content = content)
+        listOf(all.take(3), all.drop(3)).forEach { row ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                row.forEach { lang ->
+                    val active = lang.code == current
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (active) P.primary else P.subtle)
+                            .clickable { onSelect(lang.code) }
+                            .padding(vertical = 9.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = lang.label,
+                            color = if (active) P.onPrimary else P.text2,
+                            fontSize = 13.sp,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
+                        )
+                    }
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun SwitchRow(title: String, subtitle: String, checked: Boolean, onChange: (Boolean) -> Unit) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text(title, color = ClaudeTextPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
-            Text(subtitle, color = ClaudeTextTertiary, fontSize = 12.sp, modifier = Modifier.padding(top = 2.dp))
-        }
-        Switch(
-            checked = checked,
-            onCheckedChange = onChange,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = ClaudeSurface,
-                checkedTrackColor = ClaudeAccent,
-                uncheckedThumbColor = ClaudeTextSecondary,
-                uncheckedTrackColor = ClaudeBorder
-            )
-        )
-    }
-}
-
-/**
- * 设置用文本框：本地暂存输入，IME Done 或失焦时才提交落库——
- * 避免每打一个字都回写设置并触发整页重组/引擎检查。
- */
-@Composable
-private fun SettingsTextField(
+private fun SettingsInputRow(
+    label: String,
     value: String,
     placeholder: String,
+    secret: Boolean = false,
     onCommit: (String) -> Unit
 ) {
     var local by remember(value) { mutableStateOf(value) }
-    OutlinedTextField(
-        value = local,
-        onValueChange = { local = it },
-        placeholder = { Text(placeholder, color = ClaudeTextTertiary, fontSize = 14.sp) },
-        modifier = Modifier
-            .fillMaxWidth()
-            .onFocusChanged { f ->
-                if (!f.isFocused && local.trim() != value) onCommit(local.trim())
-            },
-        singleLine = true,
-        shape = RoundedCornerShape(10.dp),
-        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-        keyboardActions = KeyboardActions(onDone = {
-            if (local.trim() != value) onCommit(local.trim())
-        }),
-        colors = OutlinedTextFieldDefaults.colors(
-            focusedTextColor = ClaudeTextPrimary,
-            unfocusedTextColor = ClaudeTextPrimary,
-            focusedBorderColor = ClaudeInputFocusBorder,
-            unfocusedBorderColor = ClaudeInputBorder,
-            focusedContainerColor = ClaudeSurface,
-            unfocusedContainerColor = ClaudeSurface,
-            cursorColor = ClaudeAccent
-        )
-    )
-}
+    var visible by remember { mutableStateOf(!secret) }
 
-@Composable
-private fun LanguageChips(current: String, onSelect: (String) -> Unit) {
-    Row(
-        Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        RecognizeLanguage.entries.take(3).forEach { lang ->
-            LangChip(lang, current, Modifier.weight(1f), onSelect)
+    Column {
+        if (label.isNotEmpty()) {
+            Text(label, fontSize = 12.sp, color = P.text3, modifier = Modifier.padding(bottom = 4.dp))
         }
-    }
-    Spacer(Modifier.height(8.dp))
-    Row(
-        Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        RecognizeLanguage.entries.drop(3).forEach { lang ->
-            LangChip(lang, current, Modifier.weight(1f), onSelect)
-        }
-    }
-}
-
-@Composable
-private fun LangChip(lang: RecognizeLanguage, current: String, modifier: Modifier, onSelect: (String) -> Unit) {
-    val selected = lang.code == current
-    Box(
-        modifier
-            .clip(RoundedCornerShape(10.dp))
-            .background(if (selected) ClaudeAccent else ClaudeSurfaceHover)
-            .clickable { onSelect(lang.code) }
-            .padding(vertical = 8.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            lang.label,
-            color = if (selected) ClaudeSurface else ClaudeTextSecondary,
-            fontSize = 13.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+        OutlinedTextField(
+            value = local,
+            onValueChange = { local = it },
+            placeholder = { Text(placeholder, color = P.text4, fontSize = 13.sp) },
+            singleLine = true,
+            visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
+            trailingIcon = if (secret) {
+                {
+                    RoundIcon(
+                        icon = if (visible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                        onClick = { visible = !visible },
+                        size = 34.dp,
+                        iconSize = 18.dp
+                    )
+                }
+            } else null,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = {
+                if (local.trim() != value) onCommit(local.trim())
+            }),
+            shape = RoundedCornerShape(12.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedTextColor = P.text,
+                unfocusedTextColor = P.text,
+                focusedBorderColor = P.accent,
+                unfocusedBorderColor = P.borderStrong,
+                focusedContainerColor = P.bg,
+                unfocusedContainerColor = P.bg,
+                cursorColor = P.accent
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .onFocusChanged { f ->
+                    if (!f.isFocused && local.trim() != value) onCommit(local.trim())
+                }
         )
-    }
-}
-
-/**
- * 字节/秒 → 「MB/s」/「KB/s」人类可读。
- */
-fun humanSpeed(bytesPerSec: Long): String {
-    return when {
-        bytesPerSec >= 1024L * 1024 -> "%.1f MB/s".format(bytesPerSec / 1024.0 / 1024.0)
-        bytesPerSec >= 1024L -> "%.0f KB/s".format(bytesPerSec / 1024.0)
-        else -> "$bytesPerSec B/s"
-    }
-}
-
-/**
- * 秒 → 「剩 5 分 23 秒」/「剩 38 秒」/「剩 1 时 12 分」。
- */
-fun humanDuration(totalSec: Long): String {
-    val h = totalSec / 3600
-    val m = (totalSec % 3600) / 60
-    val s = totalSec % 60
-    return when {
-        h > 0 -> "${h}时${m}分"
-        m > 0 -> "${m}分${s}秒"
-        else -> "${s}秒"
     }
 }

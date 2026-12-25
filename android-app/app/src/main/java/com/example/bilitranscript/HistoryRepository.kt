@@ -19,12 +19,8 @@ import kotlinx.serialization.json.Json
 import java.util.UUID
 
 /**
- * 一条历史文案记录（不可变 / 公共领域模型）。
- *
- * 注意：存储层已经迁移到 Room (`history_records` 表)。
- * 此处保留 `data class` 作为 UI/VM 层使用的纯领域对象。
- *
- * `@Serializable` 仅用于一次性从旧 JSON 文件读取历史（迁移期）。
+ * 一条历史文案记录（不可变领域模型）。
+ * v3 起同时持久化逐句时间轴 [segments]，历史回看同样支持时间轴浏览与 SRT 导出。
  */
 @Serializable
 data class HistoryRecord(
@@ -34,17 +30,15 @@ data class HistoryRecord(
     val text: String,
     val wordCount: Int,
     val durationSec: Int,
-    /** 来源标签：官方字幕 / SenseVoice / Whisper */
     val source: String,
     val createdAt: Long,
-    val favorite: Boolean = false
+    val favorite: Boolean = false,
+    val segments: List<TranscriptSegment> = emptyList()
 )
 
 /**
  * 历史仓库（Room 实现）：
- *  - 读：`records` 是冷流式 StateFlow，UI 监听自动刷新
- *  - 写：所有 mutation 走 suspend Room 方法
- *  - 同 BV 号去重：保留收藏状态并置顶
+ *  - 同 BV 号去重：复用原记录 ID 并清理旧重复项，保留收藏状态并置顶（修复旧版重复入库 Bug）
  */
 class HistoryRepository(context: Context) {
 
@@ -57,8 +51,6 @@ class HistoryRepository(context: Context) {
     val records: StateFlow<List<HistoryRecord>> = _records
 
     init {
-        // Room 的 Flow 是冷流，但只要订阅就会持续推送。
-        // 这里用进程级 SupervisorJob 保持订阅，UI 也能直接收 Room 的 LiveData/Flow。
         scope.launch {
             dao.observeAll()
                 .map { list -> list.map { it.toDomain() } }
@@ -66,10 +58,6 @@ class HistoryRepository(context: Context) {
         }
     }
 
-    /**
-     * 历史 → Room 迁移期：从旧 JSON 文件导入一次（如果表为空且文件存在）。
-     * 之后由 Room 接管，文件不再读取。
-     */
     suspend fun load() = withContext(Dispatchers.IO) {
         val existing = dao.count()
         if (existing == 0) {
@@ -78,15 +66,20 @@ class HistoryRepository(context: Context) {
                 legacy.forEach { dao.insert(it) }
             }
         }
-        // 立即填一份缓存（init{} 中的 flow 会持续刷新）
         _records.value = dao.getAll().map { it.toDomain() }
     }
 
-    /** 新增一条；同 BV 号已存在则替换（保留收藏状态、移到最前）。 */
+    /** 新增一条；同 bvid 已存在时先清理旧记录并保留收藏状态，避免历史列表重复堆叠。 */
     suspend fun add(record: HistoryRecord) = withContext(Dispatchers.IO) {
-        val existing = dao.getLatestByBvid(record.bvid)
+        val existing = if (record.bvid.isNotBlank()) dao.getLatestByBvid(record.bvid) else null
         val keptFavorite = existing?.favorite == true
-        val finalRecord = record.copy(favorite = record.favorite || keptFavorite)
+        if (existing != null && record.bvid.isNotBlank()) {
+            dao.deleteByBvid(record.bvid)
+        }
+        val finalRecord = record.copy(
+            id = existing?.id ?: record.id,
+            favorite = record.favorite || keptFavorite
+        )
         dao.insert(finalRecord.toEntity())
     }
 
@@ -105,8 +98,6 @@ class HistoryRepository(context: Context) {
 
     fun newId(): String = UUID.randomUUID().toString()
 
-    // ---- 旧 JSON 文件一次性导入（迁移期用） ----
-
     private fun readLegacyJson(): List<HistoryRecordEntity> {
         val file = java.io.File(app.filesDir, LEGACY_FILE_NAME)
         if (!file.exists()) return emptyList()
@@ -116,7 +107,6 @@ class HistoryRepository(context: Context) {
                 ListSerializer(HistoryRecord.serializer()),
                 file.readText()
             )
-            // 顺手把旧文件改名存档，避免再次导入；同时给用户一个保留旧数据的备份
             val backup = java.io.File(app.filesDir, "$LEGACY_FILE_NAME.migrated")
             if (!backup.exists()) file.renameTo(backup)
             list.map { it.toEntity() }
