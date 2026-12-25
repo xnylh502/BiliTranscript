@@ -1,75 +1,231 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/panelRoot"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:orientation="vertical"
-    android:padding="20dp"
-    android:background="@drawable/glass_panel_bg">
+    android:paddingStart="16dp"
+    android:paddingEnd="16dp"
+    android:paddingTop="10dp"
+    android:paddingBottom="16dp">
 
-    <!-- 拖拽头 -->
+    <!-- 拖拽条 -->
     <LinearLayout
         android:id="@+id/dragHandle"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
         android:gravity="center"
-        android:paddingBottom="8dp">
+        android:paddingTop="2dp"
+        android:paddingBottom="10dp">
         <View
-            android:layout_width="40dp"
-            android:layout_height="4dp"
-            android:background="#50FFFFFF"
-            android:layout_gravity="center" />
+            android:id="@+id/dragIndicator"
+            android:layout_width="36dp"
+            android:layout_height="4dp" />
     </LinearLayout>
 
+    <!-- 顶栏：品牌星芒 + 标题 + 当前引擎胶囊 + 快捷操作 -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="horizontal"
         android:gravity="center_vertical">
 
+        <com.example.bilitranscript.WaveSparkView
+            android:id="@+id/panelSpark"
+            android:layout_width="20dp"
+            android:layout_height="20dp" />
+
         <TextView
-            android:layout_width="0dp"
+            android:id="@+id/tvPanelTitle"
+            android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text="粘贴B站链接"
-            android:textColor="#E8F4F8"
+            android:layout_marginStart="8dp"
+            android:text="快速提取"
             android:textSize="16sp"
             android:textStyle="bold" />
 
-        <ImageView
+        <TextView
+            android:id="@+id/tvEngineBadge"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:layout_marginStart="8dp"
+            android:layout_marginEnd="6dp"
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp"
+            android:paddingTop="2dp"
+            android:paddingBottom="2dp"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:text="SenseVoice"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/btnOpenApp"
+            android:layout_width="wrap_content"
+            android:layout_height="28dp"
+            android:gravity="center"
+            android:paddingStart="9dp"
+            android:paddingEnd="9dp"
+            android:layout_marginEnd="6dp"
+            android:text="主界面"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/btnHideBall"
+            android:layout_width="wrap_content"
+            android:layout_height="28dp"
+            android:gravity="center"
+            android:paddingStart="9dp"
+            android:paddingEnd="9dp"
+            android:layout_marginEnd="6dp"
+            android:text="关闭"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+
+        <TextView
             android:id="@+id/btnClose"
-            android:layout_width="32dp"
-            android:layout_height="32dp"
-            android:src="@android:drawable/ic_menu_close_clear_cancel"
-            android:background="?android:attr/selectableItemBackgroundBorderless"
-            android:padding="4dp" />
+            android:layout_width="28dp"
+            android:layout_height="28dp"
+            android:gravity="center"
+            android:text="×"
+            android:textSize="18sp" />
     </LinearLayout>
 
+    <!-- 剪贴板链接快捷卡片（检测到支持平台链接时自动显示） -->
+    <LinearLayout
+        android:id="@+id/clipBanner"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="12dp"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:paddingStart="12dp"
+        android:paddingEnd="10dp"
+        android:paddingTop="9dp"
+        android:paddingBottom="9dp"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <TextView
+                android:id="@+id/tvClipTitle"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="检测到剪贴板链接"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tvClipUrl"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:textSize="11sp" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/btnClipExtract"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:paddingTop="5dp"
+            android:paddingBottom="5dp"
+            android:text="立即提取"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+    </LinearLayout>
+
+    <!-- 链接输入框 -->
     <EditText
         android:id="@+id/etUrl"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="12dp"
         android:minLines="2"
-        android:maxLines="3"
+        android:maxLines="4"
+        android:gravity="top|start"
         android:padding="12dp"
-        android:textSize="14sp"
-        android:textColor="#E8F4F8"
-        android:textColorHint="#60E8F4F8"
-        android:hint="粘贴分享链接（B站/抖音/快手/小红书）"
-        android:background="@drawable/glass_input_bg"
-        android:inputType="textMultiLine" />
+        android:textSize="13sp"
+        android:hint="粘贴 B站 / 抖音 / 小红书 / 快手链接"
+        android:inputType="textMultiLine"
+        android:imeOptions="actionDone"
+        android:importantForAutofill="no" />
 
+    <!-- 内联快捷操作：粘贴 / 清空 -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:orientation="horizontal"
+        android:gravity="center_vertical">
+
+        <TextView
+            android:id="@+id/btnPaste"
+            android:layout_width="wrap_content"
+            android:layout_height="30dp"
+            android:gravity="center"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp"
+            android:text="粘贴链接"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/btnClearUrl"
+            android:layout_width="wrap_content"
+            android:layout_height="30dp"
+            android:layout_marginStart="8dp"
+            android:gravity="center"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp"
+            android:text="清空"
+            android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/tvSupportedPlatforms"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:gravity="end"
+            android:text="B站 · 抖音 · 小红书 · 快手"
+            android:textSize="10sp" />
+    </LinearLayout>
+
+    <!-- 错误提示条 -->
+    <TextView
+        android:id="@+id/tvPanelError"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:paddingStart="11dp"
+        android:paddingEnd="11dp"
+        android:paddingTop="8dp"
+        android:paddingBottom="8dp"
+        android:textSize="12sp"
+        android:lineSpacingMultiplier="1.25"
+        android:visibility="gone" />
+
+    <!-- 主提取按钮 -->
     <TextView
         android:id="@+id/btnSubmit"
         android:layout_width="match_parent"
-        android:layout_height="48dp"
-        android:layout_marginTop="16dp"
+        android:layout_height="44dp"
+        android:layout_marginTop="12dp"
         android:gravity="center"
-        android:text="✨ 开始提取"
-        android:textColor="#0A1628"
-        android:textSize="16sp"
-        android:textStyle="bold"
-        android:background="@drawable/cyan_button_bg" />
+        android:text="开始提取"
+        android:textSize="14sp"
+        android:textStyle="bold" />
 
 </LinearLayout>

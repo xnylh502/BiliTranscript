@@ -386,25 +386,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 toast("${spec.name} 下载完成并已启用")
                 selectModel(spec.id)
             } else {
-                toast("${spec.name} 下载失败，可重试或导入压缩包")
+                val reason = modelManager.lastErrorOf(spec.id)
+                toast(
+                    if (!reason.isNullOrBlank()) "${spec.name}：$reason"
+                    else "${spec.name} 下载失败，可重试或导入压缩包"
+                )
             }
         } catch (_: CancellationException) {
-            toast("已暂停下载 ${spec.name}（下次可断点续传）")
+            toast("已取消 ${spec.name} 下载/解压")
         }
     }
 
     fun cancelModelDownload(specId: String) {
         modelManager.cancelDownload(specId)
-        toast("已取消下载，保留断点分段")
+        toast("已取消下载/解压")
     }
 
     fun importModel(spec: AsrModelSpec, uri: Uri) = viewModelScope.launch {
-        val ok = modelManager.importFromArchive(spec, uri)
-        if (ok) {
-            toast("${spec.name} 导入成功并已启用")
-            selectModel(spec.id)
-        } else {
-            toast("${spec.name} 导入失败，请检查压缩包内容")
+        try {
+            val ok = modelManager.importFromArchive(spec, uri)
+            if (ok) {
+                toast("${spec.name} 导入成功并已启用")
+                selectModel(spec.id)
+            } else {
+                val reason = modelManager.lastErrorOf(spec.id)
+                toast(
+                    if (!reason.isNullOrBlank()) "${spec.name} $reason"
+                    else "${spec.name} 导入失败，请检查压缩包内容"
+                )
+            }
+        } catch (_: CancellationException) {
+            toast("已取消导入 ${spec.name}")
         }
     }
 

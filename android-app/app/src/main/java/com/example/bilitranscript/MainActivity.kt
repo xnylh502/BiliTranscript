@@ -213,6 +213,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun launchFloatingBall() {
+        if (FloatingBallService.isRunning.value) {
+            val intent = Intent(this, FloatingBallService::class.java).setAction(FloatingBallService.ACTION_HIDE)
+            startService(intent)
+            Toast.makeText(this, "悬浮球已关闭", Toast.LENGTH_SHORT).show()
+            return
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
             != PackageManager.PERMISSION_GRANTED
@@ -386,6 +392,7 @@ private fun AgentDrawer(
     val history by vm.history.collectAsStateWithLifecycle()
     val statuses by vm.modelStatuses.collectAsStateWithLifecycle()
     val progress by vm.progressUi.collectAsStateWithLifecycle()
+    val ballRunning by FloatingBallService.isRunning.collectAsStateWithLifecycle()
 
     val installedCount = remember(statuses) { statuses.count { it.installed } }
 
@@ -436,7 +443,8 @@ private fun AgentDrawer(
                     DrawerNavItem(
                         icon = Icons.Rounded.BubbleChart,
                         label = "桌面悬浮球",
-                        selected = false
+                        selected = false,
+                        trailing = if (ballRunning) "运行中" else ""
                     ) { onLaunchFloatingBall() }
 
                     DrawerNavItem(

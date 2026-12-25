@@ -286,13 +286,19 @@ fun SettingsScreen(
                     }
                 }
 
+                val ballRunning by FloatingBallService.isRunning.collectAsStateWithLifecycle()
                 SettingsRow(
                     icon = Icons.Rounded.BubbleChart,
-                    title = "启动桌面悬浮球",
-                    subtitle = "在 B站 / 抖音内随时呼出后台提取",
+                    title = if (ballRunning) "桌面悬浮球（运行中）" else "启动桌面悬浮球",
+                    subtitle = if (ballRunning) "点击关闭悬浮球，或在通知栏展开/取消任务"
+                    else "在 B站 / 抖音内随时呼出后台提取",
                     onClick = onLaunchFloatingBall
                 ) {
-                    LIcon(Icons.Rounded.ChevronRight, P.text3, 20.dp)
+                    if (ballRunning) {
+                        TagPill("关闭", P.tintErr, P.err)
+                    } else {
+                        LIcon(Icons.Rounded.ChevronRight, P.text3, 20.dp)
+                    }
                 }
 
                 Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
