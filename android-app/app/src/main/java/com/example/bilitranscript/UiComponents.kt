@@ -147,6 +147,86 @@ private fun taperedRay(cx: Float, cy: Float, length: Float, wBase: Float, wTip: 
     }
 }
 
+/**
+ * 橙色神经元伸缩跳动动效（用于「文案总结排序 · 压缩中…」）：
+ *  - 外层橙色能量光晕柔和呼吸扩散
+ *  - 6 条橙色树突纤维与突触末梢沿放射轴依次弹性伸缩跳动
+ *  - 中心神经元胞体随心跳节拍微微缩放，丝滑呈现聚合压缩感
+ */
+@Composable
+fun NeuronCompressPulse(
+    size: Dp = 44.dp,
+    color: Color = P.brand,
+    modifier: Modifier = Modifier
+) {
+    var t by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(Unit) {
+        val start = withFrameNanos { it }
+        while (true) {
+            withFrameNanos { now ->
+                t = (now - start) / 1e9f
+            }
+        }
+    }
+    Canvas(modifier.size(size)) {
+        val s = minOf(this.size.width, this.size.height)
+        val cx = this.size.width / 2f
+        val cy = this.size.height / 2f
+        val omega = 2f * PI.toFloat() / 1.18f
+
+        // 1. 呼吸光晕涟漪（两圈错相）
+        val pulseA = (t % 1.4f) / 1.4f
+        val pulseB = ((t + 0.7f) % 1.4f) / 1.4f
+        drawCircle(
+            color = color.copy(alpha = (1f - pulseA) * 0.24f),
+            radius = s * (0.18f + 0.30f * pulseA),
+            center = Offset(cx, cy)
+        )
+        drawCircle(
+            color = color.copy(alpha = (1f - pulseB) * 0.18f),
+            radius = s * (0.16f + 0.28f * pulseB),
+            center = Offset(cx, cy)
+        )
+
+        // 2. 6 条橙色神经元树突 + 末端突触球弹性伸缩跳动
+        val rotDeg = (t * 28f) % 360f
+        for (i in 0 until 6) {
+            val phase = t * omega - i * 0.85f
+            val stretch = 0.56f + 0.44f * (0.5f + 0.5f * sin(phase))
+            val angleRad = Math.toRadians((i * 60.0 + rotDeg))
+            val reach = s * 0.41f * stretch
+            val tipX = cx + (cos(angleRad) * reach).toFloat()
+            val tipY = cy + (sin(angleRad) * reach).toFloat()
+
+            drawLine(
+                color = color.copy(alpha = 0.55f + 0.40f * stretch),
+                start = Offset(cx, cy),
+                end = Offset(tipX, tipY),
+                strokeWidth = s * (0.048f + 0.022f * stretch),
+                cap = androidx.compose.ui.graphics.StrokeCap.Round
+            )
+            drawCircle(
+                color = color,
+                radius = s * (0.055f + 0.036f * stretch),
+                center = Offset(tipX, tipY)
+            )
+        }
+
+        // 3. 中心橙色神经元胞体弹性跳动
+        val coreBeat = 0.86f + 0.26f * (0.5f + 0.5f * sin(t * omega * 1.15f))
+        drawCircle(
+            color = color,
+            radius = s * 0.165f * coreBeat,
+            center = Offset(cx, cy)
+        )
+        drawCircle(
+            color = Color.White.copy(alpha = 0.32f),
+            radius = s * 0.065f * coreBeat,
+            center = Offset(cx - s * 0.035f, cy - s * 0.035f)
+        )
+    }
+}
+
 // =============================================================================
 // 基础容器与按钮（高质感细边框 + 胶囊操作按钮）
 // =============================================================================

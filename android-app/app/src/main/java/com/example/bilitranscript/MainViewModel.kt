@@ -70,8 +70,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _progressUi = MutableStateFlow(ProgressUi())
     val progressUi: StateFlow<ProgressUi> = _progressUi
 
+    private val _sessionItems = MutableStateFlow<List<ResultUi>>(emptyList())
+    val sessionItems: StateFlow<List<ResultUi>> = _sessionItems
+
     private val _resultUi = MutableStateFlow<ResultUi?>(null)
     val resultUi: StateFlow<ResultUi?> = _resultUi
+
+    private val _summaryProgress = MutableStateFlow(SummaryProgressUi())
+    val summaryProgress: StateFlow<SummaryProgressUi> = _summaryProgress
 
     private val _toastUi = MutableStateFlow(ToastUi())
     val toastUi: StateFlow<ToastUi> = _toastUi
@@ -83,7 +89,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private set
 
     private var extractJob: Job? = null
+    private var summaryJob: Job? = null
     private var updateDownloadJob: Job? = null
+    private var entrySeq = 0L
 
     init {
         // 监听已安装模型 × 已拥有引擎变化，实时刷新右侧栏「智能搭配顾问」矩阵
@@ -203,7 +211,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 startedAtMs = started,
                 error = null
             )
-            _resultUi.value = null
 
             try {
                 val outcome = pipeline.extract(url) { fraction, phase ->
@@ -212,6 +219,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         phase = phase
                     )
                 }
+                _videoUrl.value = ""
                 handleOutcome(outcome)
             } catch (_: CancellationException) {
                 _progressUi.value = _progressUi.value.copy(
@@ -251,7 +259,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 startedAtMs = started,
                 error = null
             )
-            _resultUi.value = null
 
             try {
                 val outcome = pipeline.extractFromLocalUri(uri, displayName, sizeBytes) { fraction, phase ->
@@ -286,7 +293,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         lastOutcome = outcome
         recomputePairingReport()
         val label = outcome.displaySourceLabel + if (outcome.usedVocalSeparation) " · 去BGM" else ""
-        _resultUi.value = ResultUi(
+        val nextId = "item_${++entrySeq}_${System.currentTimeMillis()}"
+        val newItem = ResultUi(
+            entryId = nextId,
             title = outcome.title,
             transcript = outcome.text,
             segments = outcome.segments,
@@ -297,6 +306,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             elapsedMs = outcome.elapsedMs,
             bvid = outcome.bvid
         )
+        _sessionItems.value = _sessionItems.value + newItem
+        _resultUi.value = newItem
         _progressUi.value = _progressUi.value.copy(
             isLoading = false,
             progress = 1f,
@@ -328,6 +339,82 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * 文案总结排序：
+     * 将本次对话从第 1 条到最后一条所有已提取文案按顺序聚合压缩为一条完整编号文案（1. xxx / 2. xxx / 3. xxx），
+     * 期间在对话底部展示橙色神经元伸缩跳动「压缩中…」动效。
+     */
+    fun compileOrderedSummary() {
+        if (_summaryProgress.value.isCompressing) return
+        val sources = _sessionItems.value.filter { !it.isSummary && it.transcript.isNotBlank() }
+        if (sources.isEmpty()) {
+            toast("当前对话还没有可整理的文案，请先提取视频")
+            return
+        }
+
+        summaryJob?.cancel()
+        summaryJob = viewModelScope.launch {
+            val total = sources.size
+            _summaryProgress.value = SummaryProgressUi(
+                isCompressing = true,
+                stage = "压缩中…",
+                detail = "正在汇集本次对话第 1 ~ $total 条文案"
+            )
+            kotlinx.coroutines.delay(480)
+            _summaryProgress.value = SummaryProgressUi(
+                isCompressing = true,
+                stage = "压缩中…",
+                detail = "正在按时间顺序整理并编号（1. 2. 3.）"
+            )
+            val orderedText = withContext(Dispatchers.Default) {
+                formatOrderedTranscripts(sources)
+            }
+            kotlinx.coroutines.delay(520)
+
+            val totalWords = orderedText.count { !it.isWhitespace() }
+            val title = "文案总结排序（共 ${total} 条）"
+            val summaryItem = ResultUi(
+                entryId = "summary_${++entrySeq}_${System.currentTimeMillis()}",
+                title = title,
+                transcript = orderedText,
+                segments = emptyList(),
+                wordCount = totalWords,
+                durationSec = sources.sumOf { it.durationSec },
+                sourceLabel = "汇总排序 · ${total}条",
+                platform = "",
+                elapsedMs = 0L,
+                bvid = "summary_${System.currentTimeMillis()}",
+                isSummary = true,
+                summaryCount = total
+            )
+            _summaryProgress.value = SummaryProgressUi()
+            _sessionItems.value = _sessionItems.value + summaryItem
+            _resultUi.value = summaryItem
+
+            if (settingsRepo.settings.value.saveHistory) {
+                historyRepo.add(
+                    HistoryRecord(
+                        id = historyRepo.newId(),
+                        bvid = summaryItem.bvid,
+                        title = title,
+                        text = orderedText,
+                        wordCount = totalWords,
+                        durationSec = summaryItem.durationSec,
+                        source = "文案总结排序",
+                        createdAt = System.currentTimeMillis(),
+                        segments = emptyList()
+                    )
+                )
+            }
+
+            if (settingsRepo.settings.value.autoCopy) {
+                copyText(orderedText, "已整理 $total 条文案并自动复制")
+            } else {
+                toast("已整理合并 $total 条文案（1 ~ $total）")
+            }
+        }
+    }
+
     /** 立即取消正在运行的提取任务。 */
     fun cancelExtraction() {
         if (extractJob?.isActive == true) {
@@ -348,9 +435,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         toast(toastMsg)
     }
 
-    fun shareTranscript() {
-        val r = _resultUi.value ?: return
-        val shareText = "【${r.title}】\n\n${r.transcript}"
+    fun shareTranscript(target: ResultUi? = null) {
+        val r = target ?: _resultUi.value ?: return
+        val shareText = if (r.isSummary) r.transcript else "【${r.title}】\n\n${r.transcript}"
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
             putExtra(Intent.EXTRA_TEXT, shareText)
@@ -359,8 +446,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         app.startActivity(Intent.createChooser(intent, "分享文案").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }
 
+    fun removeSessionItem(entryId: String) {
+        val next = _sessionItems.value.filterNot { it.entryId == entryId }
+        _sessionItems.value = next
+        _resultUi.value = next.lastOrNull()
+    }
+
     fun newSession() {
+        summaryJob?.cancel()
+        _summaryProgress.value = SummaryProgressUi()
         lastOutcome = null
+        _sessionItems.value = emptyList()
         _resultUi.value = null
         _videoUrl.value = ""
         _progressUi.value = _progressUi.value.copy(
@@ -372,6 +468,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openHistory(record: HistoryRecord) {
+        summaryJob?.cancel()
+        _summaryProgress.value = SummaryProgressUi()
+        val isSummaryRecord = record.bvid.startsWith("summary_") || record.source == "文案总结排序"
         val platform = when {
             record.bvid.startsWith("dy_") -> "抖音"
             record.bvid.startsWith("xhs_") -> "小红书"
@@ -391,7 +490,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             platform = platform,
             engineDisplayName = record.source
         )
-        _resultUi.value = ResultUi(
+        val item = ResultUi(
+            entryId = "hist_${record.id}_${++entrySeq}",
             title = record.title,
             transcript = record.text,
             segments = record.segments,
@@ -400,8 +500,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             sourceLabel = record.source,
             platform = platform,
             elapsedMs = 0L,
-            bvid = record.bvid
+            bvid = record.bvid,
+            isSummary = isSummaryRecord
         )
+        _sessionItems.value = listOf(item)
+        _resultUi.value = item
         _progressUi.value = _progressUi.value.copy(statusText = "来自历史记录", error = null)
     }
 
@@ -809,6 +912,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun clipboard(): ClipboardManager =
         app.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+
+    companion object {
+        /**
+         * 将本次对话从第 1 条到最后一条所有文案整理成标准编号汇总文本：
+         * 1. 第一条完整文案
+         *
+         * 2. 第二条完整文案
+         *
+         * 3. 第三条完整文案
+         */
+        internal fun formatOrderedTranscripts(items: List<ResultUi>): String {
+            return items
+                .filter { !it.isSummary && it.transcript.isNotBlank() }
+                .mapIndexed { idx, item ->
+                    val cleaned = item.transcript
+                        .lines()
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                        .joinToString("\n")
+                    "${idx + 1}. $cleaned"
+                }
+                .joinToString("\n\n")
+        }
+    }
 }
 
 data class ProgressUi(
@@ -823,7 +950,14 @@ data class ProgressUi(
     val error: String? = null
 )
 
+data class SummaryProgressUi(
+    val isCompressing: Boolean = false,
+    val stage: String = "",
+    val detail: String = ""
+)
+
 data class ResultUi(
+    val entryId: String = "",
     val title: String,
     val transcript: String,
     val segments: List<TranscriptSegment>,
@@ -832,7 +966,9 @@ data class ResultUi(
     val sourceLabel: String?,
     val platform: String,
     val elapsedMs: Long,
-    val bvid: String
+    val bvid: String,
+    val isSummary: Boolean = false,
+    val summaryCount: Int = 0
 ) {
     val hasTimeline: Boolean get() = segments.isNotEmpty()
     val estReadMinutes: Int get() = ((wordCount + 349) / 350).coerceAtLeast(1)

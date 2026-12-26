@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -38,6 +39,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -56,6 +60,7 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.FormatListNumbered
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Menu
@@ -108,11 +113,10 @@ import com.example.bilitranscript.theme.P
 import kotlinx.coroutines.delay
 
 /**
- * Agent 风格首页：
- *  - 极简顶栏：抽屉菜单 + 实时引擎状态胶囊（点击快切模型/选项）+ 新建/历史入口
- *  - 静默更新提示条（有新 Release 时出现，不弹窗打扰）
- *  - 主画布平滑切换：温暖问候欢迎态 ↔ Agent 分步执行时间线 ↔ 纯文本/时间轴双视图工作台
- *  - 底部悬浮圆角 Composer：一键粘贴提取 / 本地音视频转写 / 模型选项胶囊 / 实时停止按钮
+ * 极简 Agent 风格首页（v3.3）：
+ *  - 空白桌面极致留白：仅保留橙色动态星芒 + 一句趣味问候语（其余入口全收进底部「+」菜单与侧边栏）
+ *  - 支持同一对话连续提取多条视频文案，不覆盖历史结果
+ *  - 「+」菜单内置「文案总结排序」：触发橙色神经元伸缩跳动「压缩中…」动效，将本对话 1..N 条文案编号整理为一条完整汇总
  */
 @Composable
 fun HomeScreen(
@@ -125,7 +129,8 @@ fun HomeScreen(
     onRequestDownload: (title: String, content: String, ext: String, mime: String) -> Unit
 ) {
     val progress by viewModel.progressUi.collectAsStateWithLifecycle()
-    val result by viewModel.resultUi.collectAsStateWithLifecycle()
+    val sessionItems by viewModel.sessionItems.collectAsStateWithLifecycle()
+    val summaryProgress by viewModel.summaryProgress.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val statuses by viewModel.modelStatuses.collectAsStateWithLifecycle()
     val updateUi by viewModel.updateUi.collectAsStateWithLifecycle()
@@ -140,6 +145,11 @@ fun HomeScreen(
         pickLocalMedia.launch(arrayOf("audio/*", "video/*"))
     }
 
+    val extractableCount = remember(sessionItems) {
+        sessionItems.count { !it.isSummary && it.transcript.isNotBlank() }
+    }
+    val hasConversation = sessionItems.isNotEmpty() || summaryProgress.isCompressing
+
     Column(
         Modifier
             .fillMaxSize()
@@ -150,11 +160,11 @@ fun HomeScreen(
         // ---- 1. 极简顶栏 ----
         HomeTopBar(
             progress = progress,
-            hasResult = result != null,
+            hasConversation = hasConversation,
             onOpenDrawer = onOpenDrawer,
             onTapEngine = { showOptionsSheet = true },
             onNewOrHistory = {
-                if (result != null) viewModel.newSession() else onOpenHistory()
+                if (hasConversation) viewModel.newSession() else onOpenHistory()
             }
         )
 
@@ -197,11 +207,11 @@ fun HomeScreen(
             }
         }
 
-        // ---- 3. 中央工作区（平滑过渡：欢迎态 / 执行态 / 结果工作台）----
+        // ---- 3. 中央工作区（纯净欢迎态 ↔ 首次执行态 ↔ 多轮对话流）----
         Box(Modifier.weight(1f).fillMaxWidth()) {
             val modeKey = when {
+                hasConversation -> "stream"
                 progress.isLoading -> "loading"
-                result != null -> "result"
                 else -> "welcome"
             }
 
@@ -211,44 +221,53 @@ fun HomeScreen(
                 label = "homeWorkspace"
             ) { state ->
                 when (state) {
-                    "loading" -> AgentExecutionPane(
-                        progress = progress,
-                        onCancel = viewModel::cancelExtraction
-                    )
-                    "result" -> result?.let { r ->
-                        TranscriptWorkspacePane(
-                            result = r,
-                            onCopyAll = viewModel::copyToClipboard,
-                            onCopySegment = { seg ->
-                                viewModel.copyText(seg.text, "已复制该句")
-                            },
-                            onCopyTimestamped = {
-                                viewModel.copyText(SrtExporter.toTimestampedText(r.segments), "已复制带时间轴文案")
-                            },
-                            onShare = viewModel::shareTranscript,
-                            onExportTxt = {
-                                onRequestDownload(r.title.ifBlank { "文案" }, r.transcript, "txt", "text/plain")
-                            },
-                            onExportSrt = {
-                                onRequestDownload(r.title.ifBlank { "字幕" }, SrtExporter.toSrt(r.segments), "srt", "application/x-subrip")
-                            },
-                            onExportMd = {
-                                onRequestDownload(
-                                    r.title.ifBlank { "文案" },
-                                    SrtExporter.toMarkdown(r.title, r.sourceLabel, r.transcript, r.segments),
-                                    "md",
-                                    "text/markdown"
-                                )
-                            },
-                            onClear = viewModel::newSession
+                    "loading" -> Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 20.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        AgentExecutionCard(
+                            progress = progress,
+                            onCancel = viewModel::cancelExtraction
                         )
                     }
+                    "stream" -> SessionConversationStream(
+                        items = sessionItems,
+                        progress = progress,
+                        summaryProgress = summaryProgress,
+                        onCancelExtraction = viewModel::cancelExtraction,
+                        onCopyItem = { r ->
+                            viewModel.copyText(
+                                r.transcript,
+                                if (r.isSummary) "已复制全部排序汇总文案" else "已复制全文到剪贴板"
+                            )
+                        },
+                        onCopySegment = { seg -> viewModel.copyText(seg.text, "已复制该句") },
+                        onCopyTimestamped = { r ->
+                            viewModel.copyText(SrtExporter.toTimestampedText(r.segments), "已复制带时间轴文案")
+                        },
+                        onShareItem = { r -> viewModel.shareTranscript(r) },
+                        onExportTxt = { r ->
+                            onRequestDownload(r.title.ifBlank { "文案" }, r.transcript, "txt", "text/plain")
+                        },
+                        onExportSrt = { r ->
+                            onRequestDownload(r.title.ifBlank { "字幕" }, SrtExporter.toSrt(r.segments), "srt", "application/x-subrip")
+                        },
+                        onExportMd = { r ->
+                            onRequestDownload(
+                                r.title.ifBlank { "文案" },
+                                SrtExporter.toMarkdown(r.title, r.sourceLabel, r.transcript, r.segments),
+                                "md",
+                                "text/markdown"
+                            )
+                        },
+                        onRemoveItem = { r -> viewModel.removeSessionItem(r.entryId) }
+                    )
                     else -> WelcomeCanvas(
                         viewModel = viewModel,
-                        error = progress.error,
-                        cohereInstalled = statuses.firstOrNull { it.spec.id == ModelManager.COHERE_2_NANO.id }?.installed == true,
-                        onPickLocal = openLocalPicker,
-                        onOpenModels = onOpenModels
+                        error = progress.error
                     )
                 }
             }
@@ -260,9 +279,12 @@ fun HomeScreen(
             focusRequester = focusRequester,
             settings = settings,
             progress = progress,
+            extractableCount = extractableCount,
+            isCompressingSummary = summaryProgress.isCompressing,
             onOpenOptions = { showOptionsSheet = true },
             onOpenModels = onOpenModels,
             onPickLocal = openLocalPicker,
+            onSummarizeOrdered = viewModel::compileOrderedSummary,
             onLaunchFloatingBall = onLaunchFloatingBall
         )
     }
@@ -295,7 +317,7 @@ fun HomeScreen(
 @Composable
 private fun HomeTopBar(
     progress: ProgressUi,
-    hasResult: Boolean,
+    hasConversation: Boolean,
     onOpenDrawer: () -> Unit,
     onTapEngine: () -> Unit,
     onNewOrHistory: () -> Unit
@@ -314,7 +336,6 @@ private fun HomeTopBar(
 
         Spacer(Modifier.weight(1f))
 
-        // 中央引擎状态胶囊：轻点即可快切模型与提取参数
         Row(
             modifier = Modifier
                 .clip(CircleShape)
@@ -353,7 +374,7 @@ private fun HomeTopBar(
         Spacer(Modifier.weight(1f))
 
         RoundIcon(
-            icon = if (hasResult) Icons.Rounded.Add else Icons.Rounded.History,
+            icon = if (hasConversation) Icons.Rounded.Add else Icons.Rounded.History,
             onClick = onNewOrHistory,
             size = 44.dp,
             iconSize = 22.dp,
@@ -362,14 +383,11 @@ private fun HomeTopBar(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+/** 极致纯净桌面：只留中央橙色星芒 + 一句俏皮问候语（其余入口全收在「+」与抽屉里）。 */
 @Composable
 private fun WelcomeCanvas(
     viewModel: MainViewModel,
-    error: String?,
-    cohereInstalled: Boolean,
-    onPickLocal: () -> Unit,
-    onOpenModels: () -> Unit
+    error: String?
 ) {
     val ctx = LocalContext.current
     val greeting = remember { Greetings.pick() }
@@ -378,12 +396,11 @@ private fun WelcomeCanvas(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 24.dp),
+            .padding(horizontal = 28.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
-        WaveSpark(size = 52.dp, busy = false, color = P.brand)
+        WaveSpark(size = 54.dp, busy = false, color = P.brand)
         Spacer(Modifier.height(18.dp))
         Text(
             text = greeting,
@@ -391,99 +408,37 @@ private fun WelcomeCanvas(
             fontWeight = FontWeight.SemiBold,
             color = P.text,
             textAlign = TextAlign.Center,
-            lineHeight = 30.sp
-        )
-        Text(
-            text = "端侧离线 AI 听写 · 隐私零上传",
-            fontSize = 13.sp,
-            color = P.text3,
-            modifier = Modifier.padding(top = 6.dp)
+            lineHeight = 31.sp
         )
 
-        Spacer(Modifier.height(22.dp))
-
-        // 支持平台点阵标签
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            listOf("B站", "抖音", "小红书", "快手", "本地文件").forEach { p ->
-                PlatformTag(p)
-            }
-        }
-
-        Spacer(Modifier.height(24.dp))
-
-        // 快捷动作胶囊组
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            if (clipLink != null) {
-                val plat = BiliDownloader.detectPlatform(clipLink)
-                CardBox(
-                    containerColor = P.tintAccent,
-                    borderColor = P.accent.copy(alpha = 0.35f),
-                    radius = 16.dp,
-                    padding = 13.dp,
-                    onClick = { viewModel.extractTranscript(clipLink) }
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        LIcon(Icons.Rounded.ContentPaste, P.accent, 19.dp)
-                        Spacer(Modifier.width(10.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text("检测到剪贴板 $plat 链接", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = P.accent)
-                            Text(clipLink.trim(), fontSize = 11.sp, color = P.text2, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                        TagPill("立即提取", P.accent, P.onAccent)
-                    }
-                }
-            }
-
+        // 仅当剪贴板检测到支持的视频链接时，提供一条极简一键提取条
+        if (clipLink != null) {
+            val plat = BiliDownloader.detectPlatform(clipLink)
+            Spacer(Modifier.height(22.dp))
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(P.tintAccent)
+                    .border(1.dp, P.accent.copy(alpha = 0.28f), RoundedCornerShape(16.dp))
+                    .clickable { viewModel.extractTranscript(clipLink) }
+                    .padding(horizontal = 13.dp, vertical = 11.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                CardBox(
-                    modifier = Modifier.weight(1f),
-                    radius = 16.dp,
-                    padding = 13.dp,
-                    onClick = onPickLocal
-                ) {
-                    LIcon(Icons.Rounded.AudioFile, P.info, 20.dp)
-                    Spacer(Modifier.height(8.dp))
-                    Text("本地音视频转文字", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = P.text)
-                    Text("MP3 / M4A / MP4 离线识别", fontSize = 11.sp, color = P.text3, modifier = Modifier.padding(top = 2.dp))
+                LIcon(Icons.Rounded.ContentPaste, P.accent, 18.dp)
+                Spacer(Modifier.width(9.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("检测到剪贴板 $plat 链接", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = P.accent)
+                    Text(clipLink.trim(), fontSize = 11.sp, color = P.text2, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-
-                CardBox(
-                    modifier = Modifier.weight(1f),
-                    radius = 16.dp,
-                    padding = 13.dp,
-                    onClick = onOpenModels
-                ) {
-                    LIcon(Icons.Rounded.AutoAwesome, P.brand, 20.dp)
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        if (cohereInstalled) "模型引擎库" else "Cohere 2 Nano",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = P.text
-                    )
-                    Text(
-                        if (cohereInstalled) "切换离线模型与后端" else "450M 旗舰新模型 · 去安装",
-                        fontSize = 11.sp,
-                        color = if (cohereInstalled) P.text3 else P.accent,
-                        modifier = Modifier.padding(top = 2.dp)
-                    )
-                }
+                Spacer(Modifier.width(8.dp))
+                TagPill("提取", P.accent, P.onAccent)
             }
         }
 
-        // 错误展示卡片
         AnimatedVisibility(visible = error != null) {
             CardBox(
-                modifier = Modifier.padding(top = 14.dp),
+                modifier = Modifier.padding(top = 16.dp),
                 containerColor = P.tintErr,
                 borderColor = P.err.copy(alpha = 0.35f),
                 radius = 14.dp,
@@ -500,9 +455,135 @@ private fun WelcomeCanvas(
     }
 }
 
+/**
+ * 多轮连续提取对话流：
+ *  - 依次展示本对话提取的第 1、2、3… 条文案卡片
+ *  - 若正在提取新视频或正在执行「文案总结排序」，在对话最底部实时展示进度 / 橙色神经元「压缩中…」卡片
+ */
+@Composable
+private fun SessionConversationStream(
+    items: List<ResultUi>,
+    progress: ProgressUi,
+    summaryProgress: SummaryProgressUi,
+    onCancelExtraction: () -> Unit,
+    onCopyItem: (ResultUi) -> Unit,
+    onCopySegment: (TranscriptSegment) -> Unit,
+    onCopyTimestamped: (ResultUi) -> Unit,
+    onShareItem: (ResultUi) -> Unit,
+    onExportTxt: (ResultUi) -> Unit,
+    onExportSrt: (ResultUi) -> Unit,
+    onExportMd: (ResultUi) -> Unit,
+    onRemoveItem: (ResultUi) -> Unit
+) {
+    val listState = rememberLazyListState()
+    val totalNodes = items.size +
+        (if (progress.isLoading) 1 else 0) +
+        (if (summaryProgress.isCompressing) 1 else 0) +
+        (if (progress.error != null) 1 else 0)
+
+    LaunchedEffect(totalNodes) {
+        if (totalNodes > 0) {
+            runCatching { listState.animateScrollToItem(totalNodes - 1) }
+        }
+    }
+
+    var normalOrder = 0
+    val indexedOrder = remember(items) {
+        var seq = 0
+        items.map { item -> if (item.isSummary) 0 else ++seq }
+    }
+
+    LazyColumn(
+        state = listState,
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        itemsIndexed(items, key = { _, it -> it.entryId.ifBlank { it.bvid + it.title } }) { idx, item ->
+            normalOrder = indexedOrder.getOrElse(idx) { idx + 1 }
+            TranscriptItemCard(
+                result = item,
+                orderIndex = normalOrder,
+                onCopyAll = { onCopyItem(item) },
+                onCopySegment = onCopySegment,
+                onCopyTimestamped = { onCopyTimestamped(item) },
+                onShare = { onShareItem(item) },
+                onExportTxt = { onExportTxt(item) },
+                onExportSrt = { onExportSrt(item) },
+                onExportMd = { onExportMd(item) },
+                onClose = { onRemoveItem(item) }
+            )
+        }
+
+        if (progress.isLoading) {
+            item(key = "active-extraction") {
+                AgentExecutionCard(progress = progress, onCancel = onCancelExtraction)
+            }
+        }
+
+        if (summaryProgress.isCompressing) {
+            item(key = "neuron-compressing") {
+                NeuronCompressingCard(summaryProgress = summaryProgress)
+            }
+        }
+
+        if (progress.error != null) {
+            item(key = "stream-error") {
+                CardBox(
+                    containerColor = P.tintErr,
+                    borderColor = P.err.copy(alpha = 0.35f),
+                    radius = 14.dp,
+                    padding = 13.dp
+                ) {
+                    Text(
+                        text = progress.error,
+                        fontSize = 13.sp,
+                        color = P.err,
+                        lineHeight = 19.sp
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** 点击「+ → 文案总结排序」后在对话底部展示的橙色神经元伸缩跳动「压缩中…」动效卡片。 */
+@Composable
+private fun NeuronCompressingCard(summaryProgress: SummaryProgressUi) {
+    CardBox(
+        containerColor = P.surface,
+        borderColor = P.brand.copy(alpha = 0.45f),
+        radius = 20.dp,
+        padding = 16.dp
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            NeuronCompressPulse(size = 46.dp, color = P.brand)
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = summaryProgress.stage.ifBlank { "压缩中…" },
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = P.accent
+                )
+                if (summaryProgress.detail.isNotBlank()) {
+                    Text(
+                        text = summaryProgress.detail,
+                        fontSize = 12.sp,
+                        color = P.text3,
+                        modifier = Modifier.padding(top = 3.dp)
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        ProgressLine(progress = 0.35f, color = P.brand, indeterminate = true, height = 5.dp)
+    }
+}
+
 /** 分步执行进度卡片（含实时耗时计时器与即时取消）。 */
 @Composable
-private fun AgentExecutionPane(
+private fun AgentExecutionCard(
     progress: ProgressUi,
     onCancel: () -> Unit
 ) {
@@ -528,89 +609,82 @@ private fun AgentExecutionPane(
         "端侧 AI 模型离线听写 (${progress.engineName.substringBefore("（")})"
     )
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp),
-        verticalArrangement = Arrangement.Center
-    ) {
-        CardBox(radius = 22.dp, padding = 20.dp) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                WaveSpark(size = 30.dp, busy = true, color = P.brand)
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = progress.phase.ifBlank { "处理中…" },
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = P.text,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = "端侧推理中 · 已耗时 %02d:%02d".format(elapsedSec / 60, elapsedSec % 60),
-                        fontSize = 12.sp,
-                        color = P.text3,
-                        modifier = Modifier.padding(top = 2.dp)
-                    )
-                }
+    CardBox(radius = 22.dp, padding = 20.dp) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            WaveSpark(size = 30.dp, busy = true, color = P.brand)
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
                 Text(
-                    text = "${(progress.progress * 100).toInt()}%",
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = P.accent
+                    text = progress.phase.ifBlank { "处理中…" },
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = P.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "端侧推理中 · 已耗时 %02d:%02d".format(elapsedSec / 60, elapsedSec % 60),
+                    fontSize = 12.sp,
+                    color = P.text3,
+                    modifier = Modifier.padding(top = 2.dp)
                 )
             }
+            Text(
+                text = "${(progress.progress * 100).toInt()}%",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                color = P.accent
+            )
+        }
 
-            Spacer(Modifier.height(16.dp))
-            ProgressLine(progress = progress.progress, color = P.accent, indeterminate = true, height = 6.dp)
-            Spacer(Modifier.height(18.dp))
+        Spacer(Modifier.height(16.dp))
+        ProgressLine(progress = progress.progress, color = P.accent, indeterminate = true, height = 6.dp)
+        Spacer(Modifier.height(18.dp))
 
-            // Agent 工具步骤清单
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                steps.forEachIndexed { idx, label ->
-                    val done = idx < activeStep
-                    val current = idx == activeStep
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        when {
-                            done -> LIcon(Icons.Rounded.CheckCircle, P.ok, 17.dp)
-                            current -> WaveSpark(size = 17.dp, busy = true, color = P.accent)
-                            else -> LIcon(Icons.Rounded.RadioButtonUnchecked, P.text4, 17.dp)
-                        }
-                        Spacer(Modifier.width(10.dp))
-                        Text(
-                            text = label,
-                            fontSize = 13.sp,
-                            fontWeight = if (current) FontWeight.SemiBold else FontWeight.Normal,
-                            color = when {
-                                done -> P.text2
-                                current -> P.text
-                                else -> P.text4
-                            }
-                        )
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            steps.forEachIndexed { idx, label ->
+                val done = idx < activeStep
+                val current = idx == activeStep
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    when {
+                        done -> LIcon(Icons.Rounded.CheckCircle, P.ok, 17.dp)
+                        current -> WaveSpark(size = 17.dp, busy = true, color = P.accent)
+                        else -> LIcon(Icons.Rounded.RadioButtonUnchecked, P.text4, 17.dp)
                     }
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        text = label,
+                        fontSize = 13.sp,
+                        fontWeight = if (current) FontWeight.SemiBold else FontWeight.Normal,
+                        color = when {
+                            done -> P.text2
+                            current -> P.text
+                            else -> P.text4
+                        }
+                    )
                 }
             }
+        }
 
-            Spacer(Modifier.height(18.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                OutlineButton(
-                    text = "取消提取",
-                    icon = Icons.Rounded.Stop,
-                    color = P.err,
-                    borderColor = P.err.copy(alpha = 0.35f),
-                    onClick = onCancel
-                )
-            }
+        Spacer(Modifier.height(18.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            OutlineButton(
+                text = "取消提取",
+                icon = Icons.Rounded.Stop,
+                color = P.err,
+                borderColor = P.err.copy(alpha = 0.35f),
+                onClick = onCancel
+            )
         }
     }
 }
 
-/** 富文案结果工作台（纯文本 / 时间轴双视图 + 关键词搜索高亮 + TXT/SRT/MD 导出）。 */
+/** 单条文案或「文案总结排序」汇总卡片（支持纯文本/时间轴双视图、文内搜索高亮与多格式导出）。 */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun TranscriptWorkspacePane(
+private fun TranscriptItemCard(
     result: ResultUi,
+    orderIndex: Int,
     onCopyAll: () -> Unit,
     onCopySegment: (TranscriptSegment) -> Unit,
     onCopyTimestamped: () -> Unit,
@@ -618,197 +692,212 @@ private fun TranscriptWorkspacePane(
     onExportTxt: () -> Unit,
     onExportSrt: () -> Unit,
     onExportMd: () -> Unit,
-    onClear: () -> Unit
+    onClose: () -> Unit
 ) {
-    var timelineMode by remember(result.bvid) { mutableStateOf(false) }
-    var searchOpen by remember(result.bvid) { mutableStateOf(false) }
-    var query by remember(result.bvid) { mutableStateOf("") }
+    var timelineMode by remember(result.entryId) { mutableStateOf(false) }
+    var searchOpen by remember(result.entryId) { mutableStateOf(false) }
+    var query by remember(result.entryId) { mutableStateOf("") }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        CardBox(radius = 20.dp, padding = 16.dp) {
-            // 标题 + 关闭
-            Row(verticalAlignment = Alignment.Top) {
-                Column(Modifier.weight(1f)) {
+    val borderCol = if (result.isSummary) P.brand.copy(alpha = 0.55f) else P.border
+
+    CardBox(radius = 20.dp, padding = 16.dp, borderColor = borderCol) {
+        // 标题行
+        Row(verticalAlignment = Alignment.Top) {
+            Column(Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    if (result.isSummary) {
+                        WaveSpark(size = 18.dp, busy = false, color = P.brand)
+                    } else if (orderIndex > 0) {
+                        TagPill("#$orderIndex", P.subtle, P.text2)
+                    }
                     Text(
                         text = result.title.ifBlank { "提取文案" },
-                        fontSize = 17.sp,
+                        fontSize = 16.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = P.text,
-                        lineHeight = 23.sp,
+                        lineHeight = 22.sp,
                         maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
                     )
-                    Row(
-                        modifier = Modifier.padding(top = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        if (result.platform.isNotBlank()) PlatformTag(result.platform)
-                        result.sourceLabel?.let { TagPill(it, P.tintAccent, P.accent) }
+                }
+                FlowRow(
+                    modifier = Modifier.padding(top = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (result.platform.isNotBlank()) PlatformTag(result.platform)
+                    result.sourceLabel?.takeIf { it.isNotBlank() }?.let { src ->
+                        TagPill(
+                            text = src.substringBefore("（").trim().ifBlank { src },
+                            bg = P.tintAccent,
+                            fg = P.accent
+                        )
                     }
-                    val meta = buildList {
-                        add("${result.wordCount} 字")
-                        add("约 ${result.estReadMinutes} 分钟阅读")
-                        if (result.elapsedMs > 0) add("耗时 %.1fs".format(result.elapsedMs / 1000.0))
-                    }.joinToString(" · ")
-                    Text(meta, fontSize = 12.sp, color = P.text3, modifier = Modifier.padding(top = 6.dp))
+                    Text(
+                        text = buildList {
+                            add("${result.wordCount} 字")
+                            if (result.elapsedMs > 0) add("%.1fs".format(result.elapsedMs / 1000.0))
+                        }.joinToString(" · "),
+                        fontSize = 12.sp,
+                        color = P.text3,
+                        modifier = Modifier.padding(top = 3.dp)
+                    )
                 }
-                RoundIcon(Icons.Rounded.Close, onClear, size = 34.dp, iconSize = 18.dp, tint = P.text3)
             }
+            RoundIcon(Icons.Rounded.Close, onClose, size = 34.dp, iconSize = 18.dp, tint = P.text3)
+        }
 
-            Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(10.dp))
 
-            // 视图切换（纯文本 / 时间轴）+ 文内搜索
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (result.hasTimeline) {
-                    SegmentedChoice(
-                        options = listOf(false to "纯文本", true to "时间轴 (${result.segments.size})"),
-                        selected = timelineMode
-                    ) { timelineMode = it }
-                } else {
-                    TagPill("全文视图", P.subtle, P.text2)
-                }
-                Spacer(Modifier.weight(1f))
-                RoundIcon(
-                    icon = Icons.Rounded.Search,
-                    onClick = {
-                        searchOpen = !searchOpen
-                        if (!searchOpen) query = ""
-                    },
-                    style = if (searchOpen) "soft" else "ghost",
-                    size = 36.dp,
-                    iconSize = 19.dp,
-                    tint = if (searchOpen) P.accent else P.text2
+        // 视图切换 + 文内搜索
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (result.hasTimeline) {
+                SegmentedChoice(
+                    options = listOf(false to "纯文本", true to "时间轴 (${result.segments.size})"),
+                    selected = timelineMode
+                ) { timelineMode = it }
+            } else {
+                TagPill(if (result.isSummary) "按序汇总" else "全文视图", P.subtle, P.text2)
+            }
+            Spacer(Modifier.weight(1f))
+            RoundIcon(
+                icon = Icons.Rounded.Search,
+                onClick = {
+                    searchOpen = !searchOpen
+                    if (!searchOpen) query = ""
+                },
+                style = if (searchOpen) "soft" else "ghost",
+                size = 34.dp,
+                iconSize = 18.dp,
+                tint = if (searchOpen) P.accent else P.text2
+            )
+        }
+
+        AnimatedVisibility(visible = searchOpen) {
+            Column(Modifier.padding(top = 10.dp)) {
+                AgentTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = "在文案中搜索关键词…",
+                    singleLine = true
                 )
             }
+        }
 
-            AnimatedVisibility(visible = searchOpen) {
-                Column(Modifier.padding(top = 10.dp)) {
-                    AgentTextField(
-                        value = query,
-                        onValueChange = { query = it },
-                        placeholder = "在文案中搜索关键词…",
-                        singleLine = true
-                    )
+        Spacer(Modifier.height(10.dp))
+
+        // 正文展示区
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(P.bg)
+                .border(1.dp, P.border, RoundedCornerShape(14.dp))
+        ) {
+            if (timelineMode && result.hasTimeline) {
+                val filteredSegs = remember(result.segments, query) {
+                    if (query.isBlank()) result.segments
+                    else result.segments.filter { it.text.contains(query, ignoreCase = true) }
                 }
-            }
-
-            Spacer(Modifier.height(12.dp))
-
-            // 正文展示区（支持高亮与点击单句复制）
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(P.bg)
-                    .border(1.dp, P.border, RoundedCornerShape(14.dp))
-            ) {
-                if (timelineMode && result.hasTimeline) {
-                    val filteredSegs = remember(result.segments, query) {
-                        if (query.isBlank()) result.segments
-                        else result.segments.filter { it.text.contains(query, ignoreCase = true) }
-                    }
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 380.dp)
-                            .verticalScroll(rememberScrollState())
-                            .padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        if (filteredSegs.isEmpty()) {
-                            Text("没有匹配「$query」的语句", fontSize = 13.sp, color = P.text3, modifier = Modifier.padding(12.dp))
-                        } else {
-                            filteredSegs.forEach { seg ->
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .clickable { onCopySegment(seg) }
-                                        .padding(horizontal = 8.dp, vertical = 7.dp),
-                                    verticalAlignment = Alignment.Top
-                                ) {
-                                    Text(
-                                        text = SrtExporter.shortTimestamp(seg.startMs),
-                                        fontSize = 11.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.Medium,
-                                        color = P.accent,
-                                        modifier = Modifier.padding(top = 3.dp, end = 10.dp)
-                                    )
-                                    Text(
-                                        text = highlightText(seg.text, query, P.tintAccent, P.accent),
-                                        fontSize = 14.sp,
-                                        lineHeight = 22.sp,
-                                        color = P.text,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    if (filteredSegs.isEmpty()) {
+                        Text("没有匹配「$query」的语句", fontSize = 13.sp, color = P.text3, modifier = Modifier.padding(12.dp))
+                    } else {
+                        filteredSegs.forEach { seg ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { onCopySegment(seg) }
+                                    .padding(horizontal = 8.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                Text(
+                                    text = SrtExporter.shortTimestamp(seg.startMs),
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Medium,
+                                    color = P.accent,
+                                    modifier = Modifier.padding(top = 3.dp, end = 10.dp)
+                                )
+                                Text(
+                                    text = highlightText(seg.text, query, P.tintAccent, P.accent),
+                                    fontSize = 14.sp,
+                                    lineHeight = 22.sp,
+                                    color = P.text,
+                                    modifier = Modifier.weight(1f)
+                                )
                             }
                         }
                     }
-                } else {
-                    SelectionContainer {
-                        Text(
-                            text = highlightText(result.transcript, query, P.tintAccent, P.accent),
-                            fontSize = 15.sp,
-                            lineHeight = 25.sp,
-                            color = P.text,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = 380.dp)
-                                .verticalScroll(rememberScrollState())
-                                .padding(14.dp)
-                        )
-                    }
+                }
+            } else {
+                SelectionContainer {
+                    Text(
+                        text = highlightText(result.transcript, query, P.tintAccent, P.accent),
+                        fontSize = 15.sp,
+                        lineHeight = 25.sp,
+                        color = P.text,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = if (result.isSummary) 440.dp else 360.dp)
+                            .verticalScroll(rememberScrollState())
+                            .padding(14.dp)
+                    )
                 }
             }
+        }
 
-            Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(12.dp))
 
-            // 主操作区
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                PrimaryButton(
-                    text = "复制全文",
-                    icon = Icons.Rounded.ContentCopy,
-                    modifier = Modifier.weight(1f),
-                    onClick = onCopyAll
-                )
-                OutlineButton(
-                    text = "分享",
-                    icon = Icons.Rounded.Share,
-                    onClick = onShare
-                )
+        // 主操作区
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            PrimaryButton(
+                text = if (result.isSummary) "复制全部排序汇总" else "复制全文",
+                icon = Icons.Rounded.ContentCopy,
+                accent = result.isSummary,
+                modifier = Modifier.weight(1f),
+                onClick = onCopyAll
+            )
+            OutlineButton(
+                text = "分享",
+                icon = Icons.Rounded.Share,
+                onClick = onShare
+            )
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        // 导出格式快捷条
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (result.hasTimeline) {
+                OutlineButton("复制时间轴", icon = Icons.Rounded.Subtitles, onClick = onCopyTimestamped)
+                OutlineButton("导出 SRT", icon = Icons.Rounded.Download, color = P.accent, onClick = onExportSrt)
             }
-
-            Spacer(Modifier.height(8.dp))
-
-            // 导出格式快捷条（横向滚动防窄屏溢出）
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                if (result.hasTimeline) {
-                    OutlineButton("复制时间轴", icon = Icons.Rounded.Subtitles, onClick = onCopyTimestamped)
-                    OutlineButton("导出 SRT", icon = Icons.Rounded.Download, color = P.accent, onClick = onExportSrt)
-                }
-                OutlineButton("导出 TXT", icon = Icons.Rounded.Description, onClick = onExportTxt)
-                OutlineButton("导出 MD", icon = Icons.Rounded.Description, onClick = onExportMd)
-            }
+            OutlineButton("导出 TXT", icon = Icons.Rounded.Description, onClick = onExportTxt)
+            OutlineButton("导出 MD", icon = Icons.Rounded.Description, onClick = onExportMd)
         }
     }
 }
@@ -836,7 +925,7 @@ private fun highlightText(
     }
 }
 
-/** 底部悬浮 Agent Composer（移动端圆角输入胶囊）。 */
+/** 底部悬浮 Agent Composer（移动端圆角输入胶囊，左下「+」内置文案总结排序与全部扩展功能）。 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AgentComposer(
@@ -844,9 +933,12 @@ private fun AgentComposer(
     focusRequester: FocusRequester,
     settings: AppSettings,
     progress: ProgressUi,
+    extractableCount: Int,
+    isCompressingSummary: Boolean,
     onOpenOptions: () -> Unit,
     onOpenModels: () -> Unit,
     onPickLocal: () -> Unit,
+    onSummarizeOrdered: () -> Unit,
     onLaunchFloatingBall: () -> Unit
 ) {
     val ctx = LocalContext.current
@@ -918,7 +1010,7 @@ private fun AgentComposer(
             Spacer(Modifier.height(11.dp))
 
             Row(verticalAlignment = Alignment.CenterVertically) {
-                // 左下「+」功能菜单
+                // 左下「+」功能菜单（含文案总结排序 + 本地文件 + 模型库 + 悬浮球）
                 Box {
                     RoundIcon(
                         icon = Icons.Rounded.Add,
@@ -934,6 +1026,20 @@ private fun AgentComposer(
                         shape = RoundedCornerShape(14.dp)
                     ) {
                         DropdownMenuItem(
+                            text = {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text("文案总结排序", color = P.accent, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                    if (extractableCount > 0) {
+                                        Spacer(Modifier.width(6.dp))
+                                        TagPill("${extractableCount}条", P.tintAccent, P.accent)
+                                    }
+                                }
+                            },
+                            leadingIcon = { LIcon(Icons.Rounded.FormatListNumbered, P.accent, 19.dp) },
+                            enabled = !isCompressingSummary,
+                            onClick = { plusMenu = false; onSummarizeOrdered() }
+                        )
+                        DropdownMenuItem(
                             text = { Text("粘贴剪贴板并提取", color = P.text, fontSize = 14.sp) },
                             leadingIcon = { LIcon(Icons.Rounded.ContentPaste, P.text2, 19.dp) },
                             onClick = { plusMenu = false; pasteAndExtract() }
@@ -944,14 +1050,13 @@ private fun AgentComposer(
                             onClick = { plusMenu = false; onPickLocal() }
                         )
                         DropdownMenuItem(
-                            text = { Text("模型引擎库（Cohere 2 Nano）", color = P.text, fontSize = 14.sp) },
+                            text = { Text("模型引擎库", color = P.text, fontSize = 14.sp) },
                             leadingIcon = { LIcon(Icons.Rounded.AutoAwesome, P.brand, 19.dp) },
                             onClick = { plusMenu = false; onOpenModels() }
                         )
-                        val ballRunning by FloatingBallService.isRunning.collectAsStateWithLifecycle()
                         DropdownMenuItem(
-                            text = { Text(if (ballRunning) "关闭悬浮球" else "打开悬浮球", color = if (ballRunning) P.err else P.text, fontSize = 14.sp) },
-                            leadingIcon = { LIcon(Icons.Rounded.BubbleChart, if (ballRunning) P.err else P.text2, 19.dp) },
+                            text = { Text("打开悬浮球", color = P.text, fontSize = 14.sp) },
+                            leadingIcon = { LIcon(Icons.Rounded.BubbleChart, P.text2, 19.dp) },
                             onClick = { plusMenu = false; onLaunchFloatingBall() }
                         )
                     }
@@ -959,7 +1064,6 @@ private fun AgentComposer(
 
                 Spacer(Modifier.width(8.dp))
 
-                // 选项状态胶囊（点击弹出底部快速设置面板）
                 Box(Modifier.weight(1f).padding(end = 8.dp)) {
                     Row(
                         modifier = Modifier
@@ -985,7 +1089,6 @@ private fun AgentComposer(
                     }
                 }
 
-                // 右下主控圆钮：提取中=停止 / 空输入=一键粘贴开提 / 有内容=陶土橙发送箭头
                 when {
                     progress.isLoading -> RoundIcon(
                         icon = Icons.Rounded.Stop,
@@ -1017,7 +1120,7 @@ private fun AgentComposer(
     }
 }
 
-/** 首页底部快捷引擎 & 提取选项面板（带 KeepUpwardScroll 防止向上滑动抖动）。 */
+/** 首页底部快捷引擎 & 提取选项面板。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun QuickOptionsSheet(
@@ -1060,9 +1163,7 @@ private fun QuickOptionsSheet(
                 statuses = statuses,
                 selectedId = settings.selectedModelId,
                 useCloudModel = settings.useCloudModel,
-                onSelect = { spec ->
-                    viewModel.selectModel(spec.id)
-                },
+                onSelect = { spec -> viewModel.selectModel(spec.id) },
                 onOpenStore = onOpenModelStore
             )
 

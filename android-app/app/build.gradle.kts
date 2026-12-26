@@ -12,8 +12,8 @@ android {
         applicationId = "com.example.bilitranscript"
         minSdk = 24
         targetSdk = 36
-        versionCode = 13
-        versionName = "3.2.0"
+        versionCode = 14
+        versionName = "3.3.0"
     }
 
     signingConfigs {

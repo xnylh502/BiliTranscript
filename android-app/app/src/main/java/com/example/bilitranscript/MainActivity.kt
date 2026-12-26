@@ -526,7 +526,7 @@ private fun AgentDrawer(
                                     leadingIcon = { LIcon(if (rec.favorite) Icons.Rounded.StarOutline else Icons.Rounded.Star, P.brand, 18.dp) },
                                     onClick = { menu = false; vm.toggleFavorite(rec.id) }
                                 )
-                                if (!rec.bvid.startsWith("local_")) {
+                                if (!rec.bvid.startsWith("local_") && !rec.bvid.startsWith("summary_")) {
                                     DropdownMenuItem(
                                         text = { Text("用当前模型重提", color = P.accent, fontSize = 14.sp) },
                                         leadingIcon = { LIcon(Icons.Rounded.Refresh, P.accent, 18.dp) },

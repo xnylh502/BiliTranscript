@@ -290,4 +290,66 @@ class CoreEnhancementsTest {
         assertTrue(BackgroundKeepAliveHelper.oemHintFor("vivo").contains("高耗电"))
         assertTrue(BackgroundKeepAliveHelper.oemHintFor("HUAWEI").contains("后台活动"))
     }
+
+    @Test
+    fun orderedSummary_formatsChronologicalNumberedListAndSkipsPreviousSummaries() {
+        val sample = listOf(
+            ResultUi(
+                entryId = "e1",
+                title = "第一条视频",
+                transcript = "  第一条文案内容  \n\n  第二行内容 ",
+                segments = emptyList(),
+                wordCount = 12,
+                durationSec = 30,
+                sourceLabel = "Cohere 2 Nano",
+                platform = "B站",
+                elapsedMs = 800L,
+                bvid = "BV1aaa"
+            ),
+            ResultUi(
+                entryId = "e2",
+                title = "第二条视频",
+                transcript = "第二条完整文案",
+                segments = emptyList(),
+                wordCount = 7,
+                durationSec = 20,
+                sourceLabel = "Cohere 2 Nano",
+                platform = "小红书",
+                elapsedMs = 600L,
+                bvid = "xhs_2"
+            ),
+            ResultUi(
+                entryId = "s1",
+                title = "旧汇总",
+                transcript = "1. 旧汇总不应被重复纳入",
+                segments = emptyList(),
+                wordCount = 12,
+                durationSec = 50,
+                sourceLabel = "汇总排序 · 2条",
+                platform = "",
+                elapsedMs = 0L,
+                bvid = "summary_1",
+                isSummary = true,
+                summaryCount = 2
+            ),
+            ResultUi(
+                entryId = "e3",
+                title = "第三条视频",
+                transcript = "第三条收尾文案",
+                segments = emptyList(),
+                wordCount = 7,
+                durationSec = 15,
+                sourceLabel = "SenseVoice",
+                platform = "抖音",
+                elapsedMs = 500L,
+                bvid = "dy_3"
+            )
+        )
+
+        val formatted = MainViewModel.formatOrderedTranscripts(sample)
+        assertEquals(
+            "1. 第一条文案内容\n第二行内容\n\n2. 第二条完整文案\n\n3. 第三条收尾文案",
+            formatted
+        )
+    }
 }
