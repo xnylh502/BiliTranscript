@@ -30,6 +30,7 @@ android-app/captures/
 *.ap_
 *.dex
 *.keystore
+!android-app/app/debug-shared.keystore
 *.jks
 
 # ===== Python =====

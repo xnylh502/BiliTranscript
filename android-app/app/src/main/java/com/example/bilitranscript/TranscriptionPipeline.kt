@@ -8,20 +8,15 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlin.coroutines.coroutineContext
 import java.io.File
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.coroutineContext
 
 /**
- * 共享提取管线：
- *  - 在线链接：解析链接 → 获取视频信息 → [字幕优先] → 下载音频 → 解码 PCM → [人声分离] → VAD+AI 离线听写
- *  - 本地文件：Content Uri → 解码 PCM → [人声分离] → VAD+AI 离线听写
- *
- * v3 修复与升级：
- *  - 修复 sweepCache 未清扫 `media_audio_*` 残留文件的漏洞
- *  - 真实接入 SpeechRecognizer 分段进度回调（VAD 实时显示已识别 X/Y 段）
- *  - 取消协程时立即中断下载/解码/分离/识别并自动清理临时缓存
- *  - 支持本地音视频文件一键离线转文字
+ * 共享提取管线（v3.2）：
+ *  - 在线链接：防 412 解析 → 获取视频信息（带 SESSDATA/WBI/网页兜底）→ [字幕优先] → 下载音频 → 解码 PCM → [GT-CRN 人声分离] → VAD+AI 离线听写
+ *  - 本地文件：Content Uri → 解码 PCM → [GT-CRN 人声分离] → VAD+AI 离线听写
+ *  - 将用户的 CPU 线程数与推理后端真实传入人声分离与语音识别，并在识别结束后记录本机实测 RTF 给「智能搭配顾问」
  */
 class TranscriptionPipeline(
     private val context: Context,
@@ -45,7 +40,7 @@ class TranscriptionPipeline(
 
             coroutineContext.ensureActive()
             onProgress(0.12f, "获取视频信息")
-            val videoInfo = downloader.getVideoInfo(bvid)
+            val videoInfo = downloader.getVideoInfo(bvid, settings.sessdata)
 
             // ---- 字幕优先：有官方/AI字幕直接秒出，100% 准确 ----
             if (settings.subtitleFirst && !bvid.startsWith("dy_") && !bvid.startsWith("xhs_") && !bvid.startsWith("ks_")) {
@@ -68,7 +63,7 @@ class TranscriptionPipeline(
                 }
             }
 
-            // ---- 降级：下载音频 + 本地/云端语音识别 ----
+            // ---- 降级：下载音频 + 本地/自定义引擎/云端语音识别 ----
             val audioFile = File(context.cacheDir, "media_audio_${System.currentTimeMillis()}_${videoInfo.bvid.hashCode()}.m4a")
             try {
                 coroutineContext.ensureActive()
@@ -85,7 +80,7 @@ class TranscriptionPipeline(
                         onProgress(p, "下载音频 ${(frac * 100).toInt()}%")
                     }
                 }
-                if (!ok) throw Exception("视频音频流下载失败，请检查网络或尝试设置 Cookie")
+                if (!ok) throw Exception("视频音频流下载失败，请检查网络或尝试在设置中填写 B站 SESSDATA")
 
                 coroutineContext.ensureActive()
                 onProgress(0.50f, "解码音频")
@@ -162,14 +157,28 @@ class TranscriptionPipeline(
     ): TranscriptOutcome {
         var pcm = samples
         var curBase = baseProgress
+        var separationApplied = false
 
-        // ---- 可选人声分离（GT-CRN 剥离 BGM / 背景噪声）----
-        if (settings.vocalSeparation && separator.isAvailable()) {
+        // ---- 可选人声分离（GT-CRN 剥离 BGM / 背景噪声；缺失时自动补齐 523KB 模型，真实按用户线程运行）----
+        if (settings.vocalSeparation) {
             coroutineContext.ensureActive()
-            onProgress(curBase, "人声分离（去 BGM）")
-            pcm = separator.separate(pcm) { p ->
+            if (!separator.isAvailable()) {
+                onProgress(curBase, "补齐人声分离模型 (523 KB)…")
+            } else {
+                val sepPlan = VocalSeparator.planWorkersAndThreads(settings.numThreads)
+                onProgress(curBase, "人声分离（${sepPlan.workers}×${sepPlan.threadsPerWorker}核）")
+            }
+            val sepOutcome = separator.separateWithStatus(
+                samples = pcm,
+                numThreads = settings.numThreads,
+                provider = settings.resolvedProvider,
+                autoDownload = true
+            ) { p ->
                 onProgress(curBase + p * 0.12f, "人声分离 ${(p * 100).toInt()}%")
             }
+            pcm = sepOutcome.samples
+            separationApplied = sepOutcome.applied
+            Log.i(TAG, "人声分离结果: applied=$separationApplied (${sepOutcome.detail})")
             curBase += 0.12f
         }
 
@@ -183,8 +192,8 @@ class TranscriptionPipeline(
         val asrSpan = (0.99f - asrStart).coerceAtLeast(0.10f)
         val detailRef = AtomicReference("AI 听写中")
         var lastRealProgress = 0f
+        val asrWallStart = System.currentTimeMillis()
 
-        // 仅在无真实分段回报时提供平滑呼吸推进；收到真实 VAD 分段进度后以真实进度为准
         val recognition = kotlinx.coroutines.coroutineScope {
             val tickerJob = launch(Dispatchers.Default) {
                 var smooth = 0f
@@ -213,6 +222,18 @@ class TranscriptionPipeline(
             }
         }
 
+        val asrElapsedMs = System.currentTimeMillis() - asrWallStart
+        if (!settings.useCloudModel && durationSec >= 3) {
+            runCatching {
+                AppGraph.benchmarks(context).recordRtf(
+                    modelId = settings.selectedModelId,
+                    engineId = settings.selectedEngineId,
+                    audioDurationSec = durationSec,
+                    elapsedMs = asrElapsedMs
+                )
+            }
+        }
+
         onProgress(1f, "完成")
         return TranscriptOutcome(
             title = title,
@@ -221,9 +242,10 @@ class TranscriptionPipeline(
             text = recognition.text,
             segments = recognition.segments,
             source = recognizer.currentSource(),
-            usedVocalSeparation = settings.vocalSeparation && separator.isAvailable(),
+            usedVocalSeparation = separationApplied,
             elapsedMs = System.currentTimeMillis() - startedAt,
-            platform = platform
+            platform = platform,
+            engineDisplayName = recognizer.getEngineName()
         )
     }
 

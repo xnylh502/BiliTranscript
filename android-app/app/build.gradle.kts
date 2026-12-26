@@ -12,13 +12,47 @@ android {
         applicationId = "com.example.bilitranscript"
         minSdk = 24
         targetSdk = 36
-        versionCode = 12
-        versionName = "3.1.0"
+        versionCode = 13
+        versionName = "3.2.0"
+    }
+
+    signingConfigs {
+        val envKeystore = System.getenv("SIGNING_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }?.let { file(it) }
+        val sharedKeystore = file("debug-shared.keystore")
+        val targetStore = when {
+            envKeystore != null && envKeystore.isFile -> envKeystore
+            sharedKeystore.isFile -> sharedKeystore
+            else -> null
+        }
+        val targetStorePass = System.getenv("SIGNING_STORE_PASSWORD")?.takeIf { it.isNotBlank() } ?: "android"
+        val targetAlias = System.getenv("SIGNING_KEY_ALIAS")?.takeIf { it.isNotBlank() } ?: "androiddebugkey"
+        val targetKeyPass = System.getenv("SIGNING_KEY_PASSWORD")?.takeIf { it.isNotBlank() } ?: "android"
+
+        getByName("debug") {
+            if (targetStore != null) {
+                storeFile = targetStore
+                storePassword = targetStorePass
+                keyAlias = targetAlias
+                keyPassword = targetKeyPass
+            }
+        }
+        create("releaseShared") {
+            if (targetStore != null) {
+                storeFile = targetStore
+                storePassword = targetStorePass
+                keyAlias = targetAlias
+                keyPassword = targetKeyPass
+            }
+        }
     }
 
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("debug")
+        }
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("releaseShared")
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }

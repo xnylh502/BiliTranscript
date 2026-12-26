@@ -14,16 +14,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.URLDecoder
 
 /**
- * 首页及全局协调 ViewModel（v3）：
+ * 首页及全局协调 ViewModel（v3.2）：
  *  - 状态按更新频率分流，保障 Compose 高刷流畅
  *  - 支持可取消的视频链接提取 & 本地音视频文件离线转文字
- *  - 集成静默 GitHub Release 更新检测与 APK 安装
- *  - 统一底部悬浮胶囊 Toast 通知
+ *  - 模型下载默认走 ModelDownloadService 前台保活服务（切后台/锁屏不中断）
+ *  - 集成自由模型/引擎仓库导入、智能搭配顾问矩阵、近 3 个月前沿 ASR 实时抓取雷达与后台保活引导
  */
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -32,10 +33,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val historyRepo = AppGraph.history(app)
     private val settingsRepo = AppGraph.settings(app)
     private val modelManager = AppGraph.models(app)
+    private val engineRegistry = AppGraph.engines(app)
+    private val benchmarkStore = AppGraph.benchmarks(app)
+    private val radarFetcher = AppGraph.radar(app)
 
     val settings: StateFlow<AppSettings> = settingsRepo.settings
     val history: StateFlow<List<HistoryRecord>> = historyRepo.records
     val modelStatuses: StateFlow<List<ModelStatus>> = modelManager.statuses
+    val inferenceEngines: StateFlow<List<InferenceEngineSpec>> = engineRegistry.engines
+    val radarSnapshot: StateFlow<RadarSnapshot> = radarFetcher.snapshot
+    val radarFetching: StateFlow<Boolean> = radarFetcher.fetching
+
+    private val deviceProfile: DeviceProfile by lazy { DeviceProfiler.probe(app) }
+
+    private val _pairingReport = MutableStateFlow(
+        PairingAdvisor.evaluate(
+            installedModels = listOf(ModelManager.BUNDLED_SENSEVOICE),
+            engines = InferenceEngineRegistry.BUILT_IN_ENGINES,
+            device = deviceProfile
+        )
+    )
+    val pairingReport: StateFlow<PairingAdvisorReport> = _pairingReport
+
+    private val _keepAliveStatus = MutableStateFlow(BackgroundKeepAliveHelper.inspect(app))
+    val keepAliveStatus: StateFlow<BackgroundKeepAliveStatus> = _keepAliveStatus
+
+    private val _engineDownloadProgress = MutableStateFlow<Map<String, Float>>(emptyMap())
+    val engineDownloadProgress: StateFlow<Map<String, Float>> = _engineDownloadProgress
+
+    private val _auxDownloading = MutableStateFlow(false)
+    val auxDownloading: StateFlow<Boolean> = _auxDownloading
 
     private val _videoUrl = MutableStateFlow("")
     val videoUrl: StateFlow<String> = _videoUrl
@@ -59,10 +86,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var updateDownloadJob: Job? = null
 
     init {
+        // 监听已安装模型 × 已拥有引擎变化，实时刷新右侧栏「智能搭配顾问」矩阵
+        viewModelScope.launch(Dispatchers.Default) {
+            combine(modelStatuses, inferenceEngines) { statuses, engines ->
+                val installed = statuses.filter { it.installed }.map { it.spec }
+                    .ifEmpty { listOf(ModelManager.BUNDLED_SENSEVOICE) }
+                PairingAdvisor.evaluate(
+                    installedModels = installed,
+                    engines = engines,
+                    device = deviceProfile,
+                    measuredRtfs = benchmarkStore.snapshotAll()
+                )
+            }.collect { report ->
+                _pairingReport.value = report
+            }
+        }
+
+        // 当后台下载服务把选中模型更新后，自动同步顶部状态栏引擎名
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsRepo.settings.collect { cur ->
+                val rec = AppGraph.recognizer(app)
+                val ready = rec.ensureReady(cur)
+                _progressUi.value = _progressUi.value.copy(
+                    engineReady = ready,
+                    engineName = rec.getEngineName(),
+                    providerLabel = rec.getProviderLabel()
+                )
+            }
+        }
+
         viewModelScope.launch(Dispatchers.IO) {
             historyRepo.load()
             TranscriptionPipeline.sweepCache(app)
             modelManager.refresh()
+            refreshKeepAliveStatus()
+
             val cur = settingsRepo.settings.value
             val rec = AppGraph.recognizer(app)
             val ready = rec.ensureReady(cur)
@@ -79,6 +137,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (cur.checkUpdateOnLaunch) {
                 checkForUpdates(manual = false)
             }
+            if (cur.radarAutoRefresh && radarFetcher.isRefreshDue(cur.radarRefreshIntervalHours)) {
+                radarFetcher.fetchLive(cur.radarWindowDays)
+            }
+        }
+    }
+
+    fun deviceProfile(): DeviceProfile = deviceProfile
+
+    fun refreshKeepAliveStatus() {
+        _keepAliveStatus.value = BackgroundKeepAliveHelper.inspect(app)
+    }
+
+    fun recomputePairingReport() {
+        viewModelScope.launch(Dispatchers.Default) {
+            val installed = modelStatuses.value.filter { it.installed }.map { it.spec }
+                .ifEmpty { listOf(ModelManager.BUNDLED_SENSEVOICE) }
+            _pairingReport.value = PairingAdvisor.evaluate(
+                installedModels = installed,
+                engines = inferenceEngines.value,
+                device = deviceProfile,
+                measuredRtfs = benchmarkStore.snapshotAll()
+            )
         }
     }
 
@@ -204,13 +284,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun handleOutcome(outcome: TranscriptOutcome) {
         lastOutcome = outcome
+        recomputePairingReport()
+        val label = outcome.displaySourceLabel + if (outcome.usedVocalSeparation) " · 去BGM" else ""
         _resultUi.value = ResultUi(
             title = outcome.title,
             transcript = outcome.text,
             segments = outcome.segments,
             wordCount = outcome.wordCount,
             durationSec = outcome.durationSec,
-            sourceLabel = outcome.source.label,
+            sourceLabel = label,
             platform = outcome.platform,
             elapsedMs = outcome.elapsedMs,
             bvid = outcome.bvid
@@ -220,7 +302,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             progress = 1f,
             phase = "完成",
             startedAtMs = 0L,
-            statusText = "提取完成 · ${outcome.source.label}"
+            statusText = "提取完成 · $label"
         )
 
         if (settingsRepo.settings.value.saveHistory) {
@@ -232,7 +314,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     text = outcome.text,
                     wordCount = outcome.wordCount,
                     durationSec = outcome.durationSec,
-                    source = outcome.source.label,
+                    source = outcome.displaySourceLabel,
                     createdAt = System.currentTimeMillis(),
                     segments = outcome.segments
                 )
@@ -289,7 +371,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    /** 从历史打开一条记录（保留持久化的时间轴与 SRT/MD 导出能力）。 */
     fun openHistory(record: HistoryRecord) {
         val platform = when {
             record.bvid.startsWith("dy_") -> "抖音"
@@ -307,7 +388,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             segments = record.segments,
             source = TranscriptSource.entries.firstOrNull { it.label == record.source } ?: TranscriptSource.SENSEVOICE,
             usedVocalSeparation = false,
-            platform = platform
+            platform = platform,
+            engineDisplayName = record.source
         )
         _resultUi.value = ResultUi(
             title = record.title,
@@ -323,7 +405,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _progressUi.value = _progressUi.value.copy(statusText = "来自历史记录", error = null)
     }
 
-    /** 用当前所选的新引擎（如 Cohere 2 Nano）重新提取一条历史视频。 */
     fun reExtractFromHistory(record: HistoryRecord): Boolean {
         val url = when {
             record.bvid.startsWith("dy_") -> runCatching { URLDecoder.decode(record.bvid.substring(3), "UTF-8") }.getOrNull()
@@ -340,7 +421,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return true
     }
 
-    // ---- 设置 ----
+    // ---- 设置与辅助模型开关（人声分离 / VAD 自动补齐）----
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
         viewModelScope.launch {
             val current = settingsRepo.settings.value
@@ -348,6 +429,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             settingsRepo.update { next }
 
             val engineChanged = current.selectedModelId != next.selectedModelId ||
+                current.selectedEngineId != next.selectedEngineId ||
                 current.language != next.language ||
                 current.numThreads != next.numThreads ||
                 current.inferenceProvider != next.inferenceProvider ||
@@ -372,34 +454,103 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // ---- 模型仓库 ----
-    fun selectModel(id: String) {
-        updateSettings { it.copy(selectedModelId = id, useCloudModel = false) }
-        val name = modelManager.specById(id)?.name ?: id
-        toast("已切换模型：$name")
+    /** 开启人声分离时自动检查并 1 秒拉取 523KB GT-CRN，确保开关永远真实生效。 */
+    fun toggleVocalSeparation(enable: Boolean, onModelStateChanged: () -> Unit = {}) {
+        if (!enable) {
+            updateSettings { it.copy(vocalSeparation = false) }
+            return
+        }
+        viewModelScope.launch {
+            val sep = AppGraph.separator(app)
+            if (sep.isAvailable()) {
+                updateSettings { it.copy(vocalSeparation = true) }
+                toast("已开启 GT-CRN 人声分离")
+            } else {
+                _auxDownloading.value = true
+                toast("正在补齐 GT-CRN 人声分离模型 (523 KB)…")
+                val ok = withContext(Dispatchers.IO) { sep.ensureModelAvailable() }
+                _auxDownloading.value = false
+                if (ok) {
+                    updateSettings { it.copy(vocalSeparation = true) }
+                    onModelStateChanged()
+                    toast("GT-CRN 模型就绪，人声分离已开启")
+                } else {
+                    toast("下载 GT-CRN 失败，请检查网络后重试")
+                }
+            }
+        }
     }
 
-    fun downloadModel(spec: AsrModelSpec) = viewModelScope.launch {
-        try {
-            val ok = modelManager.download(spec)
-            if (ok) {
-                toast("${spec.name} 下载完成并已启用")
-                selectModel(spec.id)
+    /** 开启 VAD 时自动检查并 1 秒拉取 629KB Silero VAD。 */
+    fun toggleVadSegment(enable: Boolean, onModelStateChanged: () -> Unit = {}) {
+        if (!enable) {
+            updateSettings { it.copy(vadSegment = false) }
+            return
+        }
+        viewModelScope.launch {
+            val vad = AppGraph.vad(app)
+            if (vad.isAvailable()) {
+                updateSettings { it.copy(vadSegment = true) }
             } else {
-                val reason = modelManager.lastErrorOf(spec.id)
-                toast(
-                    if (!reason.isNullOrBlank()) "${spec.name}：$reason"
-                    else "${spec.name} 下载失败，可重试或导入压缩包"
-                )
+                _auxDownloading.value = true
+                toast("正在补齐 Silero VAD 模型 (629 KB)…")
+                val ok = withContext(Dispatchers.IO) { vad.ensureModelAvailable() }
+                _auxDownloading.value = false
+                if (ok) {
+                    updateSettings { it.copy(vadSegment = true) }
+                    onModelStateChanged()
+                    toast("Silero VAD 模型就绪，智能切句已开启")
+                } else {
+                    toast("下载 Silero VAD 失败，请检查网络后重试")
+                }
             }
-        } catch (_: CancellationException) {
-            toast("已取消 ${spec.name} 下载/解压")
+        }
+    }
+
+    // ---- 模型仓库（走前台保活服务高速下载 + 自由仓库导入）----
+    fun selectModel(id: String) {
+        val spec = modelManager.specById(id)
+        if (spec?.engine == AsrEngine.EXTERNAL) {
+            val currentEngine = engineRegistry.findById(settingsRepo.settings.value.selectedEngineId)
+            if (currentEngine?.kind != EngineKind.LOCAL_OR_LAN_HTTP) {
+                toast("该模型为 ${spec.format.label} 格式，请先在「推理引擎」接入支持它的本地服务")
+                return
+            }
+        }
+        updateSettings { it.copy(selectedModelId = id, useCloudModel = false) }
+        toast("已切换模型：${spec?.name ?: id}")
+    }
+
+    /** 通过 ModelDownloadService 前台服务高速下载（切后台/锁屏不中断）。 */
+    fun downloadModel(spec: AsrModelSpec) {
+        refreshKeepAliveStatus()
+        runCatching {
+            ModelDownloadService.enqueue(app, spec.id, autoSelect = spec.engine != AsrEngine.EXTERNAL)
+            val status = _keepAliveStatus.value
+            if (!status.isAllReady) {
+                toast("已启动 8 路后台下载；建议开启「忽略电池优化」防切后台断流")
+            } else {
+                toast("已启动后台高速下载：${spec.name}")
+            }
+        }.onFailure {
+            // 极端系统限制前台服务启动时，平滑降级为协程内下载
+            viewModelScope.launch {
+                val ok = modelManager.download(spec)
+                if (ok) {
+                    toast("${spec.name} 下载完成并已启用")
+                    if (spec.engine != AsrEngine.EXTERNAL) selectModel(spec.id)
+                } else {
+                    val reason = modelManager.lastErrorOf(spec.id)
+                    toast(if (!reason.isNullOrBlank()) "${spec.name}：$reason" else "${spec.name} 下载失败")
+                }
+            }
         }
     }
 
     fun cancelModelDownload(specId: String) {
+        ModelDownloadService.cancel(app, specId)
         modelManager.cancelDownload(specId)
-        toast("已取消下载/解压")
+        toast("已暂停下载（已保留断点分段）")
     }
 
     fun importModel(spec: AsrModelSpec, uri: Uri) = viewModelScope.launch {
@@ -407,7 +558,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val ok = modelManager.importFromArchive(spec, uri)
             if (ok) {
                 toast("${spec.name} 导入成功并已启用")
-                selectModel(spec.id)
+                if (spec.engine != AsrEngine.EXTERNAL) selectModel(spec.id)
             } else {
                 val reason = modelManager.lastErrorOf(spec.id)
                 toast(
@@ -429,6 +580,139 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun modelInstalledBytes(spec: AsrModelSpec): Long = modelManager.installedSizeBytes(spec)
+
+    /** 解析任意粘贴的模型仓库链接（HuggingFace / ModelScope / GitHub / 直链）。 */
+    suspend fun inspectCustomModelRepo(url: String, customName: String = ""): ModelRepoInspectResult =
+        RepoImporter.inspectModelUrl(url, customName)
+
+    /** 确认将解析出的自定义模型加入模型库（并可选立即拉起后台高速下载）。 */
+    fun addCustomModel(spec: AsrModelSpec, startDownload: Boolean = true) {
+        modelManager.addCustomModel(spec)
+        if (startDownload && spec.files.isNotEmpty()) {
+            downloadModel(spec)
+        } else {
+            toast("已加入模型库：${spec.name}")
+        }
+    }
+
+    // ---- 推理引擎自由导入与管理 ----
+    suspend fun inspectCustomEngine(
+        url: String,
+        customName: String = "",
+        apiKey: String = "",
+        defaultModel: String = ""
+    ): EngineInspectResult = engineRegistry.inspectEngineUrl(url, customName, apiKey, defaultModel)
+
+    fun addCustomEngine(spec: InferenceEngineSpec) {
+        engineRegistry.addOrUpdate(spec)
+        toast("已登记推理引擎：${spec.name}")
+        if (spec.isDirectlyExecutable) {
+            selectEngine(spec.id)
+        }
+    }
+
+    fun selectEngine(engineId: String) {
+        val eng = engineRegistry.findById(engineId) ?: return
+        if (!eng.isDirectlyExecutable) {
+            toast("「${eng.name}」为归档仓库包，需搭配本地 HTTP 服务或内置 ORT 运行")
+            return
+        }
+        updateSettings {
+            it.copy(
+                selectedEngineId = eng.id,
+                inferenceProvider = eng.builtInProvider?.code ?: it.inferenceProvider,
+                useCloudModel = false
+            )
+        }
+        toast("已切换推理引擎：${eng.name}")
+    }
+
+    fun removeCustomEngine(engineId: String) {
+        val target = engineRegistry.findById(engineId) ?: return
+        engineRegistry.remove(engineId)
+        if (settingsRepo.settings.value.selectedEngineId == engineId) {
+            updateSettings {
+                it.copy(
+                    selectedEngineId = InferenceProvider.CPU.engineId,
+                    inferenceProvider = InferenceProvider.CPU.code
+                )
+            }
+        }
+        toast("已移除引擎：${target.name}")
+    }
+
+    fun pingCustomEngine(spec: InferenceEngineSpec) = viewModelScope.launch {
+        toast("正在测速 ${spec.name}…")
+        val ms = engineRegistry.pingEngine(spec)
+        if (ms >= 0) toast("${spec.name} 连通正常（延迟 ${ms}ms）")
+        else toast("${spec.name} 连接失败，请确认服务已启动")
+    }
+
+    fun downloadEngineAsset(spec: InferenceEngineSpec) = viewModelScope.launch {
+        if (_engineDownloadProgress.value.containsKey(spec.id)) return@launch
+        _engineDownloadProgress.value = _engineDownloadProgress.value + (spec.id to 0.02f)
+        val ok = engineRegistry.downloadEngineAsset(spec) { p ->
+            _engineDownloadProgress.value = _engineDownloadProgress.value + (spec.id to p)
+        }
+        _engineDownloadProgress.value = _engineDownloadProgress.value - spec.id
+        if (ok) toast("${spec.name} 引擎包已下载到本地")
+        else toast("${spec.name} 下载失败，请检查网络或直链有效性")
+    }
+
+    // ---- 右侧栏「智能搭配顾问」一键应用 ----
+    fun applyPairing(eval: PairingEvaluation) {
+        if (!eval.canApplyDirectly) {
+            toast("当前组合暂不可直接运行：${eval.headline}")
+            return
+        }
+        updateSettings {
+            it.copy(
+                selectedModelId = eval.model.id,
+                selectedEngineId = eval.engine.id,
+                inferenceProvider = eval.engine.builtInProvider?.code ?: it.inferenceProvider,
+                numThreads = eval.recommendedThreads,
+                vadSegment = eval.recommendedVad,
+                vocalSeparation = eval.recommendedVocalSep,
+                cohereCleanMode = eval.recommendedCohereClean,
+                useCloudModel = false
+            )
+        }
+        toast("已一键应用：${eval.model.name} + ${eval.engine.name}（${eval.recommendedThreads}核）")
+    }
+
+    // ---- 近 3 个月前沿 ASR 实时抓取雷达 ----
+    fun refreshRadar(manual: Boolean = true) = viewModelScope.launch {
+        val days = settingsRepo.settings.value.radarWindowDays
+        val snap = radarFetcher.fetchLive(days)
+        if (manual) {
+            if (snap.items.isNotEmpty()) {
+                toast("实时抓取完成：近 ${days} 天共发现 ${snap.items.size} 条前沿模型/引擎")
+            } else {
+                toast(snap.lastError ?: "未抓取到新模型，请稍后重试")
+            }
+        }
+    }
+
+    /** 从雷达卡片一键导入并拉起下载（模型进模型库、推理引擎进引擎库）。 */
+    fun importFromRadar(item: RadarModelItem) = viewModelScope.launch {
+        try {
+            if (item.itemType == "ENGINE") {
+                toast("正在解析推理引擎仓库 ${item.title}…")
+                val res = engineRegistry.inspectEngineUrl(item.repoUrl, item.title)
+                engineRegistry.addOrUpdate(res.spec)
+                toast("已导入引擎：${res.spec.name}")
+            } else {
+                toast("正在解析模型仓库 ${item.title}…")
+                val targetUrl = item.downloadChannels.firstOrNull {
+                    it.contains("huggingface.co") || it.contains("hf-mirror.com") || it.contains("modelscope.cn") || it.endsWith(".tar.bz2", true)
+                } ?: item.repoUrl
+                val res = RepoImporter.inspectModelUrl(targetUrl, item.title)
+                addCustomModel(res.spec, startDownload = res.spec.files.isNotEmpty())
+            }
+        } catch (e: Exception) {
+            toast("导入失败：${e.message}")
+        }
+    }
 
     // ---- 应用内更新 ----
     fun checkForUpdates(manual: Boolean = false) = viewModelScope.launch {

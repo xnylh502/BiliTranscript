@@ -11,6 +11,11 @@ enum class TranscriptSource(val label: String) {
     WHISPER("Whisper"),
     PARAFORMER("Paraformer"),
     QWEN3("Qwen3-ASR"),
+    TRANSDUCER("Zipformer/TDT"),
+    NEMO_CTC("NeMo/Parakeet"),
+    MOONSHINE("Moonshine"),
+    DOLPHIN("Dolphin"),
+    CUSTOM_ENGINE("自定义引擎"),
     CLOUD("云端 API")
 }
 
@@ -35,10 +40,12 @@ data class TranscriptOutcome(
     val source: TranscriptSource,
     val usedVocalSeparation: Boolean,
     val elapsedMs: Long = 0L,
-    val platform: String = ""
+    val platform: String = "",
+    val engineDisplayName: String = ""
 ) {
     val wordCount: Int get() = text.count { !it.isWhitespace() }
     val hasTimeline: Boolean get() = segments.isNotEmpty()
+    val displaySourceLabel: String get() = engineDisplayName.ifBlank { source.label }
 }
 
 /** 管线进度回调：fraction 0..1，phase 是中文阶段名 */

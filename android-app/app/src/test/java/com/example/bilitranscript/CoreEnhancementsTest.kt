@@ -171,4 +171,123 @@ class CoreEnhancementsTest {
         assertEquals(null, ModelManager.archiveEntryRelPath("../evil.onnx"))
         assertEquals(null, ModelManager.archiveEntryRelPath("pkg/../../evil.onnx"))
     }
+
+    @Test
+    fun biliWbiAndHtmlJsonExtraction_defeat412Cleanly() {
+        val mixin = BiliDownloader.buildWbiMixinKey(
+            "7cd084941338484aae1ad9425b84077c",
+            "4932caff0ff746eab6f01bf08b70ac45"
+        )
+        assertEquals("ea1db124af3c7062474693fa704f4ff8", mixin)
+        val signed = BiliDownloader.signWbiParams(mapOf("bvid" to "BV1fiS5zmETf"), mixin, wtsSec = 1700000000L)
+        assertTrue(signed.contains("bvid=BV1fiS5zmETf"))
+        assertTrue(signed.contains("wts=1700000000"))
+        assertTrue(signed.contains("w_rid="))
+
+        val html = """<script>window.__INITIAL_STATE__={"videoData":{"title":"测试{标题}","cid":123456,"duration":98}};(function(){})()</script>"""
+        val extracted = BiliDownloader.extractAssignedJson(html, "window.__INITIAL_STATE__=")
+        assertEquals("""{"videoData":{"title":"测试{标题}","cid":123456,"duration":98}}""", extracted)
+    }
+
+    @Test
+    fun cpuThreadsAndVocalSeparator_respectEveryBudgetLevel() {
+        // 1 核绝不能被强制拉到 4 核
+        val p1 = SpeechRecognizer.planThreadAllocation(AsrEngine.SENSEVOICE, userThreads = 1, vadEnabled = true, highRam = true)
+        assertEquals(1, p1.workers)
+        assertEquals(1, p1.threadsPerWorker)
+        assertEquals(1, p1.totalThreads)
+
+        val p2 = SpeechRecognizer.planThreadAllocation(AsrEngine.SENSEVOICE, userThreads = 2, vadEnabled = true, highRam = true)
+        assertEquals(2, p2.totalThreads)
+
+        val p3 = SpeechRecognizer.planThreadAllocation(AsrEngine.SENSEVOICE, userThreads = 3, vadEnabled = true, highRam = true)
+        assertEquals(3, p3.totalThreads)
+
+        val p6 = SpeechRecognizer.planThreadAllocation(AsrEngine.COHERE, userThreads = 6, vadEnabled = true, highRam = true)
+        assertEquals(2, p6.workers)
+        assertEquals(3, p6.threadsPerWorker)
+        assertEquals(6, p6.totalThreads)
+
+        // 低内存下大模型强制单路防 OOM，仍充分利用用户线程
+        val lowRam = SpeechRecognizer.planThreadAllocation(AsrEngine.COHERE, userThreads = 4, vadEnabled = true, highRam = false)
+        assertEquals(1, lowRam.workers)
+        assertEquals(4, lowRam.threadsPerWorker)
+
+        // 人声分离按预算精确分配
+        assertEquals(1, VocalSeparator.planWorkersAndThreads(1).totalThreads)
+        assertEquals(2, VocalSeparator.planWorkersAndThreads(2).totalThreads)
+        assertEquals(4, VocalSeparator.planWorkersAndThreads(4).totalThreads)
+        assertEquals(6, VocalSeparator.planWorkersAndThreads(6).totalThreads)
+        assertEquals(8, VocalSeparator.planWorkersAndThreads(8).totalThreads)
+    }
+
+    @Test
+    fun repoImporter_classifiesOnnxTransducerGgufAndRawPytorch() {
+        val tdt = RepoImporter.classifyRepoFiles(
+            "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8",
+            listOf(
+                RepoImporter.RemoteFileEntry("encoder.int8.onnx", 400_000_000L),
+                RepoImporter.RemoteFileEntry("encoder.onnx", 800_000_000L),
+                RepoImporter.RemoteFileEntry("decoder.int8.onnx", 30_000_000L),
+                RepoImporter.RemoteFileEntry("joiner.int8.onnx", 10_000_000L),
+                RepoImporter.RemoteFileEntry("tokens.txt", 40_000L)
+            )
+        )
+        assertEquals(ModelFormat.ONNX_SHERPA, tdt.format)
+        assertEquals(AsrEngine.TRANSDUCER, tdt.engine)
+        // 自动跳过冗余 fp32 encoder.onnx
+        assertFalse(tdt.selectedFiles.any { it.path == "encoder.onnx" })
+
+        val gguf = RepoImporter.classifyRepoFiles(
+            "ggerganov/whisper.cpp",
+            listOf(RepoImporter.RemoteFileEntry("ggml-large-v3-turbo-q5_0.bin", 574_000_000L))
+        )
+        assertEquals(ModelFormat.GGUF_GGML, gguf.format)
+        assertEquals(AsrEngine.EXTERNAL, gguf.engine)
+    }
+
+    @Test
+    fun pairingAdvisor_evaluatesMatrixAndFlagsIncompatiblePairs() {
+        val device = DeviceProfile(
+            cpuCores = 8,
+            isArm64 = true,
+            primaryAbi = "arm64-v8a",
+            totalRamMb = 12_288L,
+            availRamMb = 6_000L,
+            socLabel = "Qualcomm SM8650",
+            sdkInt = 35
+        )
+        val ggufModel = AsrModelSpec(
+            id = "custom-gguf",
+            name = "Whisper GGUF",
+            engine = AsrEngine.EXTERNAL,
+            bundled = false,
+            approxSizeMb = 500,
+            description = "gguf",
+            format = ModelFormat.GGUF_GGML
+        )
+        val report = PairingAdvisor.evaluate(
+            installedModels = listOf(ModelManager.BUNDLED_SENSEVOICE, ModelManager.COHERE_2_NANO, ggufModel),
+            engines = InferenceEngineRegistry.BUILT_IN_ENGINES,
+            device = device
+        )
+        assertTrue(report.fastest != null)
+        assertTrue(report.bestPerformance != null)
+        assertTrue(report.mostComfortable != null)
+        // Cohere 2 Nano 识别最舒服且优先 KleidiAI 而非 NNAPI
+        assertEquals(ModelManager.COHERE_2_NANO.id, report.mostComfortable?.model?.id)
+        assertEquals(InferenceProvider.CPU.engineId, report.mostComfortable?.engine?.id)
+        // GGUF 与内置 ONNX 引擎必须标记不兼容
+        val ggufOnOrt = report.matrix.first { it.model.id == "custom-gguf" && it.engine.id == InferenceProvider.CPU.engineId }
+        assertEquals(PairingCompatibility.INCOMPATIBLE, ggufOnOrt.compatibility)
+        assertFalse(ggufOnOrt.canApplyDirectly)
+    }
+
+    @Test
+    fun backgroundKeepAlive_returnsOemSpecificGuidance() {
+        assertTrue(BackgroundKeepAliveHelper.oemHintFor("Xiaomi").contains("无限制"))
+        assertTrue(BackgroundKeepAliveHelper.oemHintFor("OnePlus").contains("完全后台"))
+        assertTrue(BackgroundKeepAliveHelper.oemHintFor("vivo").contains("高耗电"))
+        assertTrue(BackgroundKeepAliveHelper.oemHintFor("HUAWEI").contains("后台活动"))
+    }
 }

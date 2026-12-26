@@ -1077,14 +1077,14 @@ private fun QuickOptionsSheet(
                         viewModel.updateSettings { it.copy(subtitleFirst = v) }
                     }
                 }
-                SettingsRow(title = "VAD 智能切句", subtitle = "跳过纯音乐并生成时间轴") {
+                SettingsRow(title = "VAD 智能切句", subtitle = "跳过纯音乐并生成时间轴（缺失自动补齐）") {
                     AgentSwitch(settings.vadSegment) { v ->
-                        viewModel.updateSettings { it.copy(vadSegment = v) }
+                        viewModel.toggleVadSegment(v)
                     }
                 }
-                SettingsRow(title = "人声分离 (去 BGM)", subtitle = "GT-CRN 降噪增强", divider = false) {
+                SettingsRow(title = "人声分离 (去 BGM)", subtitle = "GT-CRN 降噪增强（响应线程数，缺失自动补齐）", divider = false) {
                     AgentSwitch(settings.vocalSeparation) { v ->
-                        viewModel.updateSettings { it.copy(vocalSeparation = v) }
+                        viewModel.toggleVocalSeparation(v)
                     }
                 }
             }

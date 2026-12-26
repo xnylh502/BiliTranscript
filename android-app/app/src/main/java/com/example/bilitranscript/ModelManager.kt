@@ -18,7 +18,11 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
@@ -39,6 +43,7 @@ import kotlin.math.min
 private const val PART_SUFFIX = ".part"
 
 /** 模型文件（下载用）：单文件可对应多个镜像源，逐个尝试直到成功。 */
+@Serializable
 data class ModelFileSpec(val filename: String, val urls: List<String>, val sizeBytes: Long) {
     /** 单 URL 的兼容构造。 */
     constructor(filename: String, url: String, sizeBytes: Long) : this(filename, listOf(url), sizeBytes)
@@ -78,8 +83,67 @@ data class AsrModelSpec(
     /** 可选的 tar.bz2 整包回退源（当免解压直链源全部不可达时自动回退到此整包并解压）。 */
     val archiveFallbackFiles: List<ModelFileSpec> = emptyList(),
     /** 整包解压后的预估字节数（仅用于磁盘空间校验；0 表示按压缩包 2.1x 估算）。 */
-    val unpackedSizeBytes: Long = 0L
+    val unpackedSizeBytes: Long = 0L,
+    /** true = 用户通过粘贴仓库链接自由导入的模型 */
+    val custom: Boolean = false,
+    /** 自定义模型的原始仓库/下载地址 */
+    val sourceUrl: String = "",
+    /** 底层模型格式（用于智能搭配顾问校验引擎兼容性） */
+    val format: ModelFormat = ModelFormat.ONNX_SHERPA
 )
+
+@Serializable
+private data class PersistedCustomModel(
+    val id: String,
+    val name: String,
+    val engine: String,
+    val approxSizeMb: Int,
+    val description: String,
+    val files: List<ModelFileSpec> = emptyList(),
+    val tier: String = ModelTier.MID.name,
+    val longDescription: String = "",
+    val downloadReliability: Int = 88,
+    val reliabilityNote: String = "",
+    val extractTarBz2: Boolean = false,
+    val sourceUrl: String = "",
+    val format: String = ModelFormat.ONNX_SHERPA.name
+) {
+    fun toSpec(): AsrModelSpec = AsrModelSpec(
+        id = id,
+        name = name,
+        engine = runCatching { AsrEngine.valueOf(engine) }.getOrDefault(AsrEngine.SENSEVOICE),
+        bundled = false,
+        approxSizeMb = approxSizeMb,
+        description = description,
+        files = files,
+        tier = runCatching { ModelTier.valueOf(tier) }.getOrDefault(ModelTier.MID),
+        longDescription = longDescription,
+        downloadReliability = downloadReliability,
+        reliabilityNote = reliabilityNote,
+        extractTarBz2 = extractTarBz2,
+        custom = true,
+        sourceUrl = sourceUrl,
+        format = runCatching { ModelFormat.valueOf(format) }.getOrDefault(ModelFormat.ONNX_SHERPA)
+    )
+
+    companion object {
+        fun from(s: AsrModelSpec): PersistedCustomModel = PersistedCustomModel(
+            id = s.id,
+            name = s.name,
+            engine = s.engine.name,
+            approxSizeMb = s.approxSizeMb,
+            description = s.description,
+            files = s.files,
+            tier = s.tier.name,
+            longDescription = s.longDescription,
+            downloadReliability = s.downloadReliability,
+            reliabilityNote = s.reliabilityNote,
+            extractTarBz2 = s.extractTarBz2,
+            sourceUrl = s.sourceUrl,
+            format = s.format.name
+        )
+    }
+}
 
 /** 实时下载/解压统计（用于 UI 显示）。 */
 data class DownloadStats(
@@ -87,7 +151,7 @@ data class DownloadStats(
     val phase: String = "",
     /** true = 当前处于本地压缩包解压阶段。 */
     val isExtracting: Boolean = false,
-    /** 当前下载/解压速度（字节/秒），滑动平均。0 表示未知/启动期。 */
+    /** 当前下载/解压速度（字节/秒），滑动窗口实时速率。0 表示未知/启动期。 */
     val bytesPerSec: Long = 0L,
     /** 预计剩余秒数。-1 表示未知。 */
     val etaSec: Long = -1L,
@@ -118,21 +182,9 @@ data class ModelStatus(
 // =============================================================================
 
 /**
- * 模型仓库：模型**不打进 APK**，而是下载/推送到手机存储
- * (`filesDir/models/<id>/`)，App 自动检测、可选用、可删除。
- *
- * ## 下载通道升级要点
- *  - **多镜像测速**：首次下载前对每个 URL 发 Range 探测，按延迟升序排序后逐个尝试。
- *    段下载始终使用**原始镜像 URL**（不缓存 302 后的 CDN 直链），每次请求由 OkHttp
- *    重新跟随重定向 —— HF/hf-mirror 的签名直链仅 1 小时有效，长下载中途会过期 403。
- *  - **分段并行**：单文件拆成最多 [MAX_CHUNKS_PER_FILE] 个 Range 段，多个协程并发拉取，
- *    每段写入独立的 `.part` 文件。常见拉满手机 4G/Wi-Fi 峰值带宽。
- *  - **断点续传**：每段独立偏移，未完成段用 `.part` 文件持久化；跨进程重启后可继续。
- *  - **每段重试**：每段都有独立的指数退避（200ms→4s），整段失败切镜像；不会整文件重来。
- *  - **200 兜底**：服务器忽略 Range 返回全量流时，仅接受 chunk0 首下的头部截断；
- *    其余段判定该镜像不支持 Range，整文件降级单流连续下载。
- *  - **连接池调优**：[OkHttpClient] 配置 keep-alive + pingInterval，
- *    避免 NAT 静默断连后等 TCP 超时。
+ * 模型仓库：模型**不打进 APK**，而是下载/推送到手机存储 (`filesDir/models/<id>/`)，
+ * 支持官方内置目录 + 用户自由复制仓库链接导入自定义模型；
+ * 采用 8 路并发 Range 分段 + OkHttp 高并发 Dispatcher(32/16) + 256KB 缓冲 + 后台前台服务保活，拉满手机带宽。
  */
 class ModelManager(private val context: Context) {
 
@@ -141,23 +193,31 @@ class ModelManager(private val context: Context) {
     private val maxRetriesPerChunk = MAX_RETRIES_PER_CHUNK
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val customJson = Json { ignoreUnknownKeys = true; prettyPrint = true; encodeDefaults = true }
 
     private val activeDownloads = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
+    @Volatile private var customSpecs: List<AsrModelSpec> = loadCustomSpecs()
+
+    private val highSpeedDispatcher = Dispatcher().apply {
+        maxRequests = 32
+        maxRequestsPerHost = 16
+    }
 
     private val client: OkHttpClient = OkHttpClient.Builder()
+        .dispatcher(highSpeedDispatcher)
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
         .followRedirects(true)
         .connectionPool(
             ConnectionPool(
-                maxIdleConnections = 16,
-                keepAliveDuration = 30,
+                maxIdleConnections = 24,
+                keepAliveDuration = 45,
                 timeUnit = TimeUnit.SECONDS
             )
         )
         .retryOnConnectionFailure(true)
-        .pingInterval(20, TimeUnit.SECONDS) // HTTP/2 PING：保持长连接，防 NAT 杀链
+        .pingInterval(15, TimeUnit.SECONDS) // HTTP/2 PING：保持长连接，防后台 NAT 杀链
         .build()
 
     private val probeClient: OkHttpClient = client.newBuilder()
@@ -166,25 +226,68 @@ class ModelManager(private val context: Context) {
         .callTimeout(10, TimeUnit.SECONDS)
         .build()
 
-    // 初始状态不含文件 IO（构造可能在主线程，避免启动卡顿）；
-    // 真实安装状态由首次 refresh()（ViewModel init 的 IO 协程里调用）填充。
-    private val _statuses = MutableStateFlow(CATALOG.map {
+    // 初始状态不含重文件 IO；真实安装状态由首次 refresh() 填充。
+    private val _statuses = MutableStateFlow(allSpecs().map {
         ModelStatus(spec = it, installed = false, downloading = false, progress = 0f)
     })
     val statuses: StateFlow<List<ModelStatus>> = _statuses
 
+    private fun customStoreFile(): File = File(modelsRoot(), "custom_models.json")
+
+    private fun loadCustomSpecs(): List<AsrModelSpec> = runCatching {
+        val f = customStoreFile()
+        if (!f.isFile) emptyList()
+        else customJson.decodeFromString<List<PersistedCustomModel>>(f.readText()).map { it.toSpec() }
+    }.getOrDefault(emptyList())
+
+    private fun saveCustomSpecs(list: List<AsrModelSpec>) {
+        runCatching {
+            val f = customStoreFile()
+            f.parentFile?.mkdirs()
+            f.writeText(customJson.encodeToString(list.map { PersistedCustomModel.from(it) }))
+        }.onFailure {
+            Log.e(TAG, "保存自定义模型列表失败: ${it.message}", it)
+        }
+    }
+
+    private fun allSpecs(): List<AsrModelSpec> = CATALOG + customSpecs
+
     // === 公开 API ===
 
-    fun catalog(): List<AsrModelSpec> = CATALOG
+    fun catalog(): List<AsrModelSpec> = allSpecs()
 
-    fun specById(id: String): AsrModelSpec? = CATALOG.firstOrNull { it.id == id }
+    fun specById(id: String): AsrModelSpec? = allSpecs().firstOrNull { it.id == id }
+
+    /** 添加或更新用户通过仓库链接导入的自定义模型。 */
+    @Synchronized
+    fun addCustomModel(spec: AsrModelSpec) {
+        val normalized = spec.copy(custom = true, bundled = false)
+        customSpecs = customSpecs.filterNot { it.id == normalized.id } + normalized
+        saveCustomSpecs(customSpecs)
+        val existing = _statuses.value.associateBy { it.spec.id }
+        _statuses.value = allSpecs().map { s ->
+            existing[s.id]?.copy(spec = s, installed = isInstalled(s))
+                ?: ModelStatus(spec = s, installed = isInstalled(s), downloading = false, progress = 0f)
+        }
+    }
+
+    /** 移除自定义导入的模型（连带清理本地文件）。 */
+    @Synchronized
+    fun removeCustomModel(specId: String) {
+        val target = customSpecs.firstOrNull { it.id == specId } ?: return
+        cancelDownload(specId)
+        modelDir(target).deleteRecursively()
+        customSpecs = customSpecs.filterNot { it.id == specId }
+        saveCustomSpecs(customSpecs)
+        _statuses.value = _statuses.value.filterNot { it.spec.id == specId }
+    }
 
     fun lastErrorOf(specId: String): String? = _statuses.value.firstOrNull { it.spec.id == specId }?.lastError
 
-    /** 选中的模型若未安装，回落到内置 SenseVoice。 */
+    /** 选中的模型若未安装或不可直接本地运行，回落到内置 SenseVoice。 */
     fun resolveUsable(selectedId: String): AsrModelSpec {
         val spec = specById(selectedId) ?: BUNDLED_SENSEVOICE
-        return if (isInstalled(spec)) spec else BUNDLED_SENSEVOICE
+        return if (spec.engine != AsrEngine.EXTERNAL && isInstalled(spec)) spec else BUNDLED_SENSEVOICE
     }
 
     fun modelsRoot(): File = File(context.filesDir, "models")
@@ -218,52 +321,70 @@ class ModelManager(private val context: Context) {
         if (!dir.isDirectory) return false
         val allFiles = dir.walkTopDown().filter { it.isFile && !it.name.contains(PART_SUFFIX) && !it.name.endsWith(".tmp") }.toList()
         if (allFiles.isEmpty()) return false
+        val minOnnx = if (spec.custom) 5_000_000L else 50_000_000L
         return when (spec.engine) {
             AsrEngine.WHISPER -> {
                 val encoder = allFiles.firstOrNull { it.name.contains("encoder") && it.name.endsWith(".onnx") }
                 val decoder = allFiles.firstOrNull { it.name.contains("decoder") && it.name.endsWith(".onnx") }
                 val tokens = allFiles.firstOrNull { it.name.endsWith("tokens.txt") }
-                encoder != null && onnxEffectiveSize(encoder) > 50_000_000L &&
-                        decoder != null && onnxEffectiveSize(decoder) > 50_000_000L &&
-                        tokens != null && tokens.length() > 10_000L
+                encoder != null && onnxEffectiveSize(encoder) > minOnnx &&
+                        decoder != null && onnxEffectiveSize(decoder) > (if (spec.custom) 5_000_000L else 50_000_000L) &&
+                        tokens != null && tokens.length() > 1_000L
             }
             AsrEngine.COHERE -> {
                 val encoder = allFiles.firstOrNull { it.name.contains("encoder") && it.name.endsWith(".onnx") }
                 val decoder = allFiles.firstOrNull { it.name.contains("decoder") && it.name.endsWith(".onnx") }
                 val tokens = allFiles.firstOrNull { it.name.endsWith("tokens.txt") }
-                encoder != null && onnxEffectiveSize(encoder) > 50_000_000L &&
+                encoder != null && onnxEffectiveSize(encoder) > minOnnx &&
                         decoder != null && onnxEffectiveSize(decoder) > 20_000_000L &&
                         tokens != null && tokens.length() > 10_000L
             }
             AsrEngine.FIRERED_CTC -> {
                 val model = allFiles.firstOrNull { it.name.endsWith(".onnx") }
                 val tokens = allFiles.firstOrNull { it.name.endsWith("tokens.txt") }
-                model != null && onnxEffectiveSize(model) > 50_000_000L &&
+                model != null && onnxEffectiveSize(model) > minOnnx &&
                         tokens != null && tokens.length() > 10_000L
             }
             AsrEngine.FIRERED_AED -> {
                 val encoder = allFiles.firstOrNull { it.name.contains("encoder") && it.name.endsWith(".onnx") }
                 val decoder = allFiles.firstOrNull { it.name.contains("decoder") && it.name.endsWith(".onnx") }
                 val tokens = allFiles.firstOrNull { it.name.endsWith("tokens.txt") }
-                encoder != null && onnxEffectiveSize(encoder) > 50_000_000L &&
+                encoder != null && onnxEffectiveSize(encoder) > minOnnx &&
                         decoder != null && onnxEffectiveSize(decoder) > 20_000_000L &&
                         tokens != null && tokens.length() > 10_000L
             }
             AsrEngine.SENSEVOICE -> {
                 val model = allFiles.firstOrNull { it.name.endsWith(".onnx") }
                 val tokens = allFiles.firstOrNull { it.name.endsWith("tokens.txt") }
-                model != null && onnxEffectiveSize(model) > 50_000_000L &&
-                        tokens != null && tokens.length() > 10_000L
+                model != null && onnxEffectiveSize(model) > minOnnx &&
+                        tokens != null && tokens.length() > 1_000L
             }
             AsrEngine.PARAFORMER -> {
-                // model.int8.onnx（或 fp32 model.onnx）+ tokens.txt
                 val model = allFiles.firstOrNull { it.name.endsWith(".onnx") }
                 val tokens = allFiles.firstOrNull { it.name.endsWith("tokens.txt") }
-                model != null && onnxEffectiveSize(model) > 50_000_000L &&
-                        tokens != null && tokens.length() > 10_000L
+                model != null && onnxEffectiveSize(model) > minOnnx &&
+                        tokens != null && tokens.length() > 1_000L
+            }
+            AsrEngine.TRANSDUCER -> {
+                val encoder = allFiles.firstOrNull { it.name.contains("encoder") && it.name.endsWith(".onnx") }
+                val decoder = allFiles.firstOrNull { it.name.contains("decoder") && it.name.endsWith(".onnx") }
+                val joiner = allFiles.firstOrNull { it.name.contains("joiner") && it.name.endsWith(".onnx") }
+                val tokens = allFiles.firstOrNull { it.name.endsWith("tokens.txt") }
+                encoder != null && onnxEffectiveSize(encoder) > 5_000_000L &&
+                        decoder != null && joiner != null && tokens != null && tokens.length() > 500L
+            }
+            AsrEngine.NEMO_CTC, AsrEngine.DOLPHIN -> {
+                val model = allFiles.firstOrNull { it.name.endsWith(".onnx") }
+                val tokens = allFiles.firstOrNull { it.name.endsWith("tokens.txt") }
+                model != null && onnxEffectiveSize(model) > 5_000_000L &&
+                        tokens != null && tokens.length() > 500L
+            }
+            AsrEngine.MOONSHINE -> {
+                val encoder = allFiles.firstOrNull { it.name.contains("encoder") && it.name.endsWith(".onnx") }
+                val tokens = allFiles.firstOrNull { it.name.endsWith("tokens.txt") }
+                encoder != null && onnxEffectiveSize(encoder) > 5_000_000L && tokens != null
             }
             AsrEngine.QWEN3 -> {
-                // conv_frontend.onnx + encoder.int8.onnx + decoder.int8.onnx + tokenizer/ 目录
                 val conv = allFiles.firstOrNull { it.name == "conv_frontend.onnx" && it.length() > 1_000_000L }
                 val encoder = allFiles.firstOrNull {
                     it.name.contains("encoder") && it.name.endsWith(".onnx") && it.length() > 10_000_000L
@@ -276,15 +397,33 @@ class ModelManager(private val context: Context) {
                 conv != null && encoder != null && decoder != null &&
                         merges.length() > 100_000L && vocab.length() > 100_000L
             }
+            AsrEngine.EXTERNAL -> {
+                // 外部格式模型（GGUF/MNN/PTE 等）：存在 > 5MB 的权重文件即视为已下载
+                allFiles.any { f ->
+                    val l = f.name.lowercase()
+                    (l.endsWith(".gguf") || l.endsWith(".bin") || l.endsWith(".mnn") ||
+                        l.endsWith(".pte") || l.endsWith(".onnx") || l.endsWith(".safetensors")) &&
+                        f.length() > 5_000_000L
+                }
+            }
         }
     }
 
     fun refresh() {
-        _statuses.value = _statuses.value.map { st -> st.copy(installed = isInstalled(st.spec)) }
+        val currentMap = _statuses.value.associateBy { it.spec.id }
+        _statuses.value = allSpecs().map { s ->
+            val old = currentMap[s.id]
+            if (old != null) old.copy(spec = s, installed = isInstalled(s))
+            else ModelStatus(spec = s, installed = isInstalled(s), downloading = false, progress = 0f)
+        }
     }
 
     fun delete(spec: AsrModelSpec) {
         if (spec.bundled) return
+        if (spec.custom) {
+            removeCustomModel(spec.id)
+            return
+        }
         cancelDownload(spec.id)
         modelDir(spec).deleteRecursively()
         refresh()
@@ -826,23 +965,40 @@ class ModelManager(private val context: Context) {
     // 关键：单文件多段并行下载
     // =============================================================================
 
-    /** 进度快照：封装每段的本段字节进度 → 通过 ticker 安全合并到全局进度。 */
+    /** 进度快照：封装每段的本段字节进度 → 通过 ticker 安全合并到全局进度，采用滑动窗口计算真实实时网速。 */
     private class DownloadTicker(val specId: String, initialTotalBytes: Long) {
         @Volatile var lastEmitAt: Long = 0
         @Volatile var wallStart: Long = System.currentTimeMillis()
-        /** 全局总字节数（探测到真实大小后可修正）。 */
         @Volatile var totalBytes: Long = initialTotalBytes
-        /** 全局 done bytes 视图。 */
         val globalDone = AtomicLong(0L)
+        private val sessionDone = AtomicLong(0L)
+        @Volatile private var windowStartAt: Long = System.currentTimeMillis()
+        @Volatile private var windowStartBytes: Long = 0L
+        @Volatile private var smoothedBps: Long = 0L
 
-        /** 段完成后增量计数。 */
-        fun add(deltaBytes: Long) = globalDone.addAndGet(deltaBytes)
+        /** 本次下载新写入字节（计入速度与总进度）。 */
+        fun add(deltaBytes: Long) {
+            if (deltaBytes <= 0L) return
+            globalDone.addAndGet(deltaBytes)
+            sessionDone.addAndGet(deltaBytes)
+        }
+
+        /** 断点续传已有字节（计入总进度，但不虚增本次瞬时网速）。 */
+        fun addResumed(existingBytes: Long) {
+            if (existingBytes <= 0L) return
+            globalDone.addAndGet(existingBytes)
+        }
 
         /** 单流兜底前重置进度，避免沿用失败的分段计数跳到 100%。 */
         fun resetForSingleStream(fileExpectedBytes: Long) {
             globalDone.set(0L)
+            sessionDone.set(0L)
             if (fileExpectedBytes > 0) totalBytes = fileExpectedBytes
-            wallStart = System.currentTimeMillis()
+            val now = System.currentTimeMillis()
+            wallStart = now
+            windowStartAt = now
+            windowStartBytes = 0L
+            smoothedBps = 0L
             lastEmitAt = 0L
         }
 
@@ -852,17 +1008,27 @@ class ModelManager(private val context: Context) {
         }
 
         /**
-         * 每 200ms 才会更新 UI。force=true 跳过节流（用于状态切换点：文件开始/结束、合并完成等）。
-         * 通过 [onTick] 回调把当前累计进度推给外层（最终会调用 setDownloading）。
+         * 每 200ms 才会更新 UI。force=true 跳过节流。
+         * 使用 1.2s 滑动窗口 + 指数平滑，切换后台/恢复后网速与 ETA 始终精准不虚高。
          */
         fun maybeTick(force: Boolean = false, onTick: (doneBytes: Long, speedBps: Long, etaSec: Long) -> Unit) {
             val now = System.currentTimeMillis()
             if (!force && now - lastEmitAt < 200) return
             val done = globalDone.get().coerceAtMost(totalBytes)
-            val elapsed = (now - wallStart).coerceAtLeast(1)
-            val speedBps = (done.toDouble() / elapsed * 1000.0).toLong()
+            val sess = sessionDone.get()
+            val winElapsed = (now - windowStartAt).coerceAtLeast(1L)
+            val winDelta = (sess - windowStartBytes).coerceAtLeast(0L)
+            val instantBps = (winDelta.toDouble() / winElapsed * 1000.0).toLong()
+            if (winElapsed >= 1200L) {
+                smoothedBps = if (smoothedBps <= 0L) instantBps else ((smoothedBps * 0.45) + (instantBps * 0.55)).toLong()
+                windowStartAt = now
+                windowStartBytes = sess
+            } else if (smoothedBps <= 0L) {
+                smoothedBps = instantBps
+            }
+            val speedBps = smoothedBps.coerceAtLeast(0L)
             val remaining = (totalBytes - done).coerceAtLeast(0L)
-            val eta = if (speedBps > 1) (remaining / speedBps) else -1L
+            val eta = if (speedBps > 1024L) (remaining / speedBps) else -1L
             lastEmitAt = now
             onTick(done, speedBps, eta)
         }
@@ -884,7 +1050,7 @@ class ModelManager(private val context: Context) {
         // 已有完整文件（有精确大小时严格比对）就直接跳过
         if (finalFile.exists() && isDownloadedSizeValid(finalFile.length(), fs.sizeBytes, actualSize)) {
             Log.i(TAG, "${fs.filename} 已存在且大小完整，跳过")
-            ticker.add(finalFile.length())
+            ticker.addResumed(finalFile.length())
             ticker.maybeTick(force = true) { done, speed, eta ->
                 pushDownloadProgressFromValues(spec.id, ticker.totalBytes, done, speed, eta)
             }
@@ -907,7 +1073,7 @@ class ModelManager(private val context: Context) {
                 }
             }
         }
-        if (alreadyDone > 0) ticker.add(alreadyDone)
+        if (alreadyDone > 0) ticker.addResumed(alreadyDone)
 
         val results: List<Boolean> = coroutineScope {
             chunks.map { chunk ->
@@ -1049,7 +1215,7 @@ class ModelManager(private val context: Context) {
             RandomAccessFile(partFile, "rw").use { raf ->
                 raf.seek(existing)
                 body.byteStream().use { input ->
-                    val buf = ByteArray(64 * 1024)
+                    val buf = ByteArray(256 * 1024)
                     var n: Int
                     var totalReadForChunk = existing
                     val targetChunkLength = chunk.length
@@ -1117,7 +1283,7 @@ class ModelManager(private val context: Context) {
                     if (tempFile.exists()) tempFile.delete()
                     BufferedOutputStream(tempFile.outputStream(), 128 * 1024).use { out ->
                         body.byteStream().use { input ->
-                            val buf = ByteArray(64 * 1024)
+                            val buf = ByteArray(256 * 1024)
                             var n: Int
                             while (input.read(buf).also { n = it } != -1) {
                                 currentCoroutineContext().ensureActive()
@@ -1363,11 +1529,11 @@ class ModelManager(private val context: Context) {
     companion object {
         private const val TAG = "ModelManager"
 
-        /** 单文件最多并行段数。4 段可在大带宽下保持稳定下载且不触发镜像源限流。 */
-        private const val MAX_CHUNKS_PER_FILE = 4
+        /** 单文件最多并行段数（8 路并发 Range 分段，配合 OkHttp Dispatcher 32/16 拉满宽带）。 */
+        private const val MAX_CHUNKS_PER_FILE = 8
 
         /** 每段最小大小；小文件就不要分了。 */
-        private const val MIN_CHUNK_BYTES = 6L * 1024 * 1024  // 6 MB
+        private const val MIN_CHUNK_BYTES = 4L * 1024 * 1024  // 4 MB
 
         /** 每段在切到下一镜像前最多重试次数。 */
         private const val MAX_RETRIES_PER_CHUNK = 3
@@ -1384,6 +1550,8 @@ class ModelManager(private val context: Context) {
         private const val HF_ORIGIN_2 = "https://huggingface.co/csukuangfj2"
         private const val GH_ASR_RELEASES = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models"
         private const val GH_PROXY_ASR_RELEASES = "https://gh-proxy.com/$GH_ASR_RELEASES"
+        private const val GH_FAST_ASR_RELEASES = "https://ghfast.top/$GH_ASR_RELEASES"
+        private const val GH_NET_ASR_RELEASES = "https://ghproxy.net/$GH_ASR_RELEASES"
 
         /** ModelScope（魔搭）zhaochaoqun 的 sherpa-onnx 官方模型国内镜像仓。 */
         private const val MS_ZHAO = "https://modelscope.cn/models/zhaochaoqun/sherpa-onnx-asr-models/resolve/master"
@@ -1497,6 +1665,8 @@ class ModelManager(private val context: Context) {
                     "sherpa-onnx-cohere-transcribe-2.0-nano-int8.tar.bz2",
                     listOf(
                         "$GH_PROXY_ASR_RELEASES/sherpa-onnx-cohere-transcribe-2.0-nano-int8.tar.bz2",
+                        "$GH_FAST_ASR_RELEASES/sherpa-onnx-cohere-transcribe-2.0-nano-int8.tar.bz2",
+                        "$GH_NET_ASR_RELEASES/sherpa-onnx-cohere-transcribe-2.0-nano-int8.tar.bz2",
                         "$GH_ASR_RELEASES/sherpa-onnx-cohere-transcribe-2.0-nano-int8.tar.bz2"
                     ),
                     515_904_224L
@@ -1515,7 +1685,7 @@ class ModelManager(private val context: Context) {
             tier = ModelTier.MID,
             longDescription = "FireRedASR2 CTC（2026-02 int8），针对普通话、粤语/川渝/吴语/闽南等 20+ 中国方言与中英混说、唱歌片段专项优化；非自回归架构推理极快。默认走免解压直链（约 740MB，下完即用）；不可达时自动回退 496MB 压缩包。",
             downloadReliability = 95,
-            reliabilityNote = "hf-mirror / HF 直链免解压（约 740MB）；不可达时自动回退 gh-proxy 整包（496MB）",
+            reliabilityNote = "hf-mirror / HF 直链免解压（约 740MB）；不可达时自动回退多国内代理整包（496MB）",
             extractTarBz2 = false,
             unpackedSizeBytes = 780_000_000L,
             files = listOf(
@@ -1541,6 +1711,8 @@ class ModelManager(private val context: Context) {
                     "sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25.tar.bz2",
                     listOf(
                         "$GH_PROXY_ASR_RELEASES/sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25.tar.bz2",
+                        "$GH_FAST_ASR_RELEASES/sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25.tar.bz2",
+                        "$GH_NET_ASR_RELEASES/sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25.tar.bz2",
                         "$GH_ASR_RELEASES/sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25.tar.bz2"
                     ),
                     520_516_278L
